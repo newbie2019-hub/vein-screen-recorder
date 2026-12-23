@@ -1,0 +1,1573 @@
+// The recorder app:
+// - Home: the main window (home.blood): Record (what to record, audio, camera, quality,
+//   countdown), Recordings, Presets and Settings.
+// - Toolbar: a floating capsule at the bottom of the screen (its hotkey hides it), and on
+//   macOS a menu bar item that shows the recording time.
+// - Countdown: a big number on the recorded screen before recording starts.
+// - Overlays: on the recorded display, a click-through layer outlining blur boxes and the
+//   zoom, and a dimmed layer for dragging out a blur box or the area to record.
+// - Drawing: a tool palette on the side of the recorded display and a layer to draw on;
+//   shapes can be selected, moved, resized and deleted. Drawings are timed marks rendered
+//   at export (marks.blood), so the video shows them appear and change as they did.
+// - Review: the secrets found after a recording, before it's exported.
+// Our windows are left out of the recording (`capture_mac.m` excludes this process). When a
+// recording stops, it's scanned for secrets, the finds are reviewed, and it's exported to
+// `~/Movies/Vein/<time>.mp4` with the chosen preset. Scanning and exporting run a slice per
+// tick, so the windows keep responding. Controls are drawn in widgets.blood.
+namespace vein
+
+/// The app's windows.
+@derive(Copy, Eq, Show)
+pub enum Win {
+    Home
+    Bar
+    Countdown
+    Overlay
+    Picker
+    Canvas
+    Palette
+    Review
+    // -- windows: camera --
+
+    // -- windows: others --
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Idle, Counting, Starting, Recording, Stopping, Scanning, Reviewing, Exporting }
+
+/// The drawing palette's tools: the mark kinds, plus selecting and erasing.
+@derive(Copy, Eq, Show)
+pub enum DrawTool { Pen, Line, Arrow, Box, Ellipse, Select, Eraser }
+
+/// What a drag on the drawing layer is doing to the selected mark.
+@derive(Copy, Eq, Show)
+pub enum Grab { Nothing, Move, Corner { i: u64 } }
+
+/// Home's sidebar pages.
+@derive(Copy, Eq, Show)
+pub enum Page { Record, Recordings, Presets, Settings }
+
+/// What the Record page records: a whole display, one app window, or part of a display.
+@derive(Copy, Eq, Show)
+pub enum Capture { Screen, Window, Area }
+
+/// The Settings page's tabs.
+@derive(Copy, Eq, Show)
+pub enum Tab { General, Recording, Audio, Camera, Output, Shortcuts, Appearance }
+
+/// A shot of a display or window uploaded to the Home window (`w` 0: none yet).
+@derive(Copy, Eq, Show)
+pub struct Shot { img: ui.ImageId = ui.ImageId { raw: 0 }, w: u32 = 0, h: u32 = 0 }
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    /// The record hotkey or toolbar button: opens the Record page, then records, then stops.
+    Record
+    /// The Record page's button.
+    Start
+    /// Picks the window to record.
+    Pick { i: u64 }
+    /// Esc: cancels the countdown or the area being picked.
+    CancelPick
+    Mode { mode: Capture }
+    NextDisplay
+    Countdown
+    NextPreset
+    UsePreset { i: u64 }
+    SetTab { tab: Tab }
+    ShowFolder
+    Tick
+    Blur
+    /// The zoom hotkey: zooms while held, or stays zoomed after a tap.
+    Zoom
+    Mic
+    System
+    ToggleBar
+    HideBar
+    ShowHome
+    CloseHome
+    Go { page: Page }
+    Open { i: u64, reveal: bool }
+    Login
+    EditKeys
+    /// Click a shortcut: the next keys pressed become it.
+    SetKey { i: u32 }
+    Quit
+    Keep { i: u64 }
+    ExportNow
+    Drag { start: bool, end: bool, x: f32, y: f32, sx: f32, sy: f32 }
+    Draw
+    UseTool { tool: DrawTool }
+    Ink { i: u64 }
+    Width
+    DeleteMark
+    ClearMarks
+    Sketch { start: bool, end: bool, x: f32, y: f32, sx: f32, sy: f32 }
+    // -- msgs: cursor --
+    CursorShow
+    CursorPress
+    CursorClick
+
+    // -- msgs: background --
+    Background { edit: BackdropEdit }
+
+    // -- msgs: camera --
+    Camera { act: CamAct }
+
+    // -- msgs: keys --
+    KeysShow
+    KeysMode
+    KeysPlace
+
+    // -- msgs: zoom --
+    ZoomOption { edit: ZoomEdit }
+}
+
+/// Hotkey ids, registered from the settings (see `Hotkeys`).
+priv const HK_RECORD: u32 = 1
+priv const HK_BLUR: u32 = 2
+priv const HK_ZOOM: u32 = 3
+priv const HK_MIC: u32 = 4
+priv const HK_SOUND: u32 = 5
+priv const HK_TOOLBAR: u32 = 6
+priv const HK_DRAW: u32 = 7
+priv const HK_COUNT: u32 = 7
+
+/// Drawing colours (0xRRGGBB) and stroke widths (points).
+priv const INKS: [u32; 6] = [0xFF3B30, 0xFFCC00, 0x34C759, 0x0A84FF, 0xFFFFFF, 0x111111]
+priv const WIDTHS: [f64; 3] = [3.0, 6.0, 10.0]
+priv const PALETTE_W: f32 = 54.0
+priv const PALETTE_H: f32 = 600.0
+/// How near (points) a click must be to pick a mark or a handle.
+priv const SLOP: f64 = 8.0
+
+// Room round the 54 pt capsule for its shadow to fade out: a shadow cut off by the window's
+// edge shows as a box.
+priv const BAR_W: f32 = 560.0
+priv const BAR_H: f32 = 90.0
+priv const COUNT_SIZE: f32 = 260.0
+
+/// Seconds of work per tick while scanning or exporting; the windows respond in between.
+priv const SLICE: f64 = 0.06
+
+/// A zoom hotkey released sooner than this was a tap: stay zoomed until the next press.
+priv const TAP: f64 = 0.3
+
+/// A finished recording in the output folder.
+@derive(Eq, Show)
+pub struct Recording {
+    name: str
+    path: str
+    bytes: u64
+    /// Its thumbnail in the Home window (`tw` 0: none), length, and whether that was looked up.
+    thumb: ui.ImageId = ui.ImageId { raw: 0 }
+    tw: u32 = 0
+    th: u32 = 0
+    secs: f64 = 0.0
+    tried: bool = false
+}
+
+pub struct App {
+    phase: Phase = .Idle
+    s: Session = Session {}
+    mic: bool = true
+    system: bool = true
+    picking: bool = false
+    /// The box being dragged, in overlay points.
+    drag: Option<Rect> = .None
+    /// The zoom in progress (its end isn't known yet).
+    zoom: Option<Span> = .None
+    /// The zoom is following the hotkey: it ends when the key comes up.
+    zoom_held: bool = false
+    elapsed: f64 = 0.0
+    status: str = ""
+    screen_w: f64 = 1440.0
+    screen_h: f64 = 900.0
+    /// Where recordings go.
+    out: str = ""
+    scan: Scanner = Scanner {}
+    ex: Exporter = Exporter {}
+    /// Distinct secrets found, and whether to blur each.
+    groups: Vec<Group> = []
+    keep: Vec<bool> = []
+    targets: Vec<Target> = []
+    /// The recorded display's AppKit frame and the recording's offset in it (`Rec.area`).
+    area: Vec<f64> = [0.0, 0.0, 1440.0, 900.0, 0.0, 0.0]
+    /// Toolbar shown while idle (it always shows while recording).
+    bar: bool = true
+    /// Started at login: closing windows hides them instead of quitting.
+    background: bool = false
+    home: bool = true
+    page: Page = .Record
+    tab: Tab = .General
+    capture: Capture = .Screen
+    /// The selected display (an index into the display targets) and window (into `targets`).
+    display: u64 = 0
+    window: u64 = 0
+    /// Shots of the targets, and those being taken.
+    shots: Vec<Shot> = []
+    wanted: Vec<u64> = []
+    /// Ticks while idle, for refreshing the preview.
+    idle_ticks: u64 = 0
+    mic_name: str = ""
+    settings_file: str = ""
+    /// The countdown: seconds in all and left, when it ends (`Rec.now`), and what it starts.
+    count_total: f64 = 0.0
+    count_left: f64 = 0.0
+    count_end: f64 = 0.0
+    pending: Target = Target {}
+    /// The Picker is choosing the area to record, not a blur box.
+    regioning: bool = false
+    files: Vec<Recording> = []
+    settings: Settings = Settings {}
+    login: bool = false
+    /// The hotkeys need registering again.
+    rekey: bool = true
+    /// The shortcut waiting for keys (an index into KEY_ROWS), or -1.
+    listening: i64 = -1
+    /// The global hotkeys are switched off so the keys being set reach Vein.
+    keys_off: bool = false
+    drawing: bool = false
+    tool: DrawTool = .Pen
+    ink: u64 = 0
+    width: u64 = 1
+    /// The mark being drawn.
+    live: Option<Mark> = .None
+    /// The selected mark (an index into `s.tl.marks`), and its edited form while dragging.
+    selected: Option<u64> = .None
+    edit: Option<Mark> = .None
+    grab: Grab = .Nothing
+    // -- app state: cursor --
+
+    // -- app state: background --
+
+    // -- app state: camera --
+    /// The recording the camera bubble has been placed in.
+    cam_dir: str = ""
+
+    // -- app state: keys --
+}
+
+/// "m:ss".
+pub fn clock(secs: f64) -> str {
+    let s = std.f64.max(secs, 0.0).to_u64()
+    let r = s % 60
+    if r < 10 { "${s / 60}:0$r" } else { "${s / 60}:$r" }
+}
+
+/// "12.3 MB".
+pub fn size_label(bytes: u64) -> str {
+    let tenths = bytes / 100000
+    if tenths < 100 { "${tenths / 10}.${tenths % 10} MB" } else { "${tenths / 10} MB" }
+}
+
+/// A rectangle from two corners, in any order.
+pub fn rect_between(ax: f64, ay: f64, bx: f64, by: f64) -> Rect {
+    Rect { x: std.f64.min(ax, bx), y: std.f64.min(ay, by), w: std.f64.abs(bx - ax), h: std.f64.abs(by - ay) }
+}
+
+/// Half the frame around the cursor: a 2x zoom (its size; it follows the mouse).
+pub fn zoom_around(tl: Timeline) -> Rect {
+    let w = tl.width / 2.0
+    let h = tl.height / 2.0
+    let n = tl.cursor.len()
+    let cx = if n > 0 { tl.cursor[n - 1].x } else { tl.width / 2.0 }
+    let cy = if n > 0 { tl.cursor[n - 1].y } else { tl.height / 2.0 }
+    fit_aspect(Rect { x: cx - w / 2.0, y: cy - h / 2.0, w, h }, tl.width, tl.height)
+}
+
+/// Shortens long window titles for the chooser (counting bytes; never splits a character).
+pub fn clip(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let i = n
+    // Back up to the start of a UTF-8 character.
+    while i > 0 && s.byte(i) >= 128 && s.byte(i) < 192 { i -= 1 }
+    "${s[0..i]}…"
+}
+
+/// Finished videos in `dir`, newest first (names are timestamps).
+fn list_recordings(dir: str) -> Vec<Recording> needs { std.sys.Fs } {
+    let out: Vec<Recording> = []
+    let entries = std.sys.Fs.list(dir) catch { _ => return out }
+    for e in entries {
+        if !e.name.ends_with(".mp4") { continue }
+        let path = std.path.join(dir, e.name)
+        let st = std.sys.Fs.lstat(path) catch { _ => continue }
+        out.push(Recording { name: e.name[0..e.name.len() - 4].clone(), path, bytes: st.len })
+    }
+    out.sort_by { a, b => b.name.cmp(a.name) }
+    out
+}
+
+/// Whether any recording still needs its thumbnail looked up.
+fn thumbs_left(a: App) -> bool {
+    if !a.home || !(a.page is .Recordings) { return false }
+    for f in a.files { if !f.tried { return true } }
+    false
+}
+
+fn shell(a: App, mut sh: ui.app.Shell<Win, Msg>) {
+    let bar_x = ((a.screen_w - BAR_W.to_f64()) / 2.0).to_f32()
+    sh.window_with(.Bar, "Vein", ui.app.WindowSpec {
+        // An overlay, not a floating panel: Blood gives panels an opaque backing, which shows
+        // as a dark box round the capsule. Overlays stay clear; they still take clicks.
+        kind: .OverlayHud {
+            size: ui.app.Size.new(BAR_W, BAR_H), origin: .Some(ui.app.Point.new(bar_x, 12.0)), close: .Ask
+            visible: a.bar, level: .Floating
+        }
+        screen_share_private: true
+    })
+    sh.on_close(.HideBar)
+    if a.home {
+        sh.window_with(.Home, "Vein", ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(1080.0, 730.0), min: .Some(ui.app.Size.new(1020.0, 700.0)), close: .Ask }
+        })
+        sh.on_close(.CloseHome)
+    }
+    let full = ui.app.Size.new(a.area[2].to_f32(), a.area[3].to_f32())
+    let at = ui.app.Point.new(a.area[0].to_f32(), a.area[1].to_f32())
+    if a.phase is .Counting {
+        let x = a.area[0] + (a.area[2] - COUNT_SIZE.to_f64()) / 2.0
+        let y = a.area[1] + (a.area[3] - COUNT_SIZE.to_f64()) / 2.0
+        sh.window_with(.Countdown, "Vein countdown", ui.app.WindowSpec {
+            kind: .OverlayHud { size: ui.app.Size.new(COUNT_SIZE, COUNT_SIZE), origin: .Some(ui.app.Point.new(x.to_f32(), y.to_f32())), ignores_mouse: true, level: .ScreenSaver }
+            screen_share_private: true
+        })
+    }
+    if a.phase is .Recording {
+        sh.window_with(.Overlay, "Vein overlay", ui.app.WindowSpec {
+            kind: .OverlayHud { size: full, origin: .Some(at), ignores_mouse: true }
+            screen_share_private: true
+        })
+    }
+    if a.picking {
+        sh.window_with(.Picker, "Vein blur", ui.app.WindowSpec {
+            kind: .OverlayHud { size: full, origin: .Some(at), ignores_mouse: false }
+            screen_share_private: true
+        })
+    }
+    if a.drawing && a.phase is .Recording {
+        // Below the click-through overlay (which draws the marks) and the palette.
+        sh.window_with(.Canvas, "Vein drawing", ui.app.WindowSpec {
+            kind: .OverlayHud { size: full, origin: .Some(at), ignores_mouse: false, level: .Floating }
+            screen_share_private: true
+        })
+        let py = a.area[1] + (a.area[3] - PALETTE_H.to_f64()) / 2.0
+        sh.window_with(.Palette, "Vein tools", ui.app.WindowSpec {
+            kind: .OverlayHud {
+                size: ui.app.Size.new(PALETTE_W, PALETTE_H)
+                origin: .Some(ui.app.Point.new((a.area[0] + 16.0).to_f32(), py.to_f32()))
+                ignores_mouse: false, level: .PopUp
+            }
+            screen_share_private: true
+        })
+    }
+    // -- shell: camera --
+    // Ticks until the bubble has been placed in the recording that just started.
+    if a.settings.look.camera.enabled && a.phase is .Recording && a.cam_dir != a.s.dir { sh.every("cam", std.time.millis(100), .Camera { act: .Tick }) }
+
+    // -- shell: keys --
+
+    if a.phase is .Reviewing {
+        let h = std.num.min(190.0 + 50.0 * a.groups.len().to_f32(), 600.0)
+        sh.window_with(.Review, "Review blur", ui.app.WindowSpec.standard(560.0, h))
+        sh.on_close(.ExportNow)
+    }
+    if a.phase is .Scanning || a.phase is .Exporting {
+        sh.every("work", std.time.millis(16), .Tick)
+    } else if a.zoom_held || a.listening >= 0 || a.phase is .Counting || (a.home && a.wanted.len() > 0) || thumbs_left(a) {
+        // The zoom key coming up, the countdown's ring, shots and thumbnails arriving.
+        sh.every("fast", std.time.millis(30), .Tick)
+    } else if a.phase is .Starting || a.phase is .Recording || a.phase is .Stopping {
+        sh.every("tick", std.time.millis(100), .Tick)
+    } else {
+        // The menu bar item and the Record page's live preview.
+        sh.every("idle", std.time.millis(250), .Tick)
+    }
+}
+
+fn draw(w: Win, a: App, mut v: ui.View<Msg>) {
+    match w {
+        .Home => draw_home(a, mut v)
+        .Bar => draw_bar(a, mut v)
+        .Countdown => draw_countdown(a, mut v)
+        .Overlay => draw_marks(a, mut v, false)
+        .Picker => draw_marks(a, mut v, true)
+        .Canvas => draw_canvas(a, mut v)
+        .Palette => draw_palette(a, mut v)
+        .Review => draw_review(a, mut v)
+        // -- draw: camera --
+
+        // -- draw: others --
+    }
+}
+
+/// A short upright line between the toolbar's groups.
+fn bar_rule(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.srgb(255, 255, 255, 0.12)) })
+    v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 22.0 }, style: st })
+}
+
+/// The floating toolbar: a capsule at the bottom of the screen (its hotkey shows and hides it).
+fn draw_bar(a: App, mut v: ui.View<Msg>) {
+    let p = pal()
+    v.row("bar", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.key(.Hotkey { id: HK_RECORD }, ui.Mods {}, .Record)
+        v.key(.Hotkey { id: HK_BLUR }, ui.Mods {}, .Blur)
+        v.key(.Hotkey { id: HK_ZOOM }, ui.Mods {}, .Zoom)
+        v.key(.Hotkey { id: HK_MIC }, ui.Mods {}, .Mic)
+        v.key(.Hotkey { id: HK_SOUND }, ui.Mods {}, .System)
+        v.key(.Hotkey { id: HK_TOOLBAR }, ui.Mods {}, .ToggleBar)
+        v.key(.Hotkey { id: HK_DRAW }, ui.Mods {}, .Draw)
+        let cap = v.style(ui.Style {
+            corners: .Capsule, bg: .Some(ui.Color.srgb(20, 20, 23, 0.96)), border_w: 1.0, border: .Some(ui.Color.srgb(255, 255, 255, 0.10))
+            pad: ui.Insets { left: 8.0, right: 8.0, top: 0.0, bottom: 0.0 }, shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: 0.4, animate: true
+        })
+        v.row("pill", ui.Box { w: .Hug, h: .Fixed { pt: 54.0 }, gap: 4.0, align: .Center, style: cap }) { mut v =>
+            let live = a.phase is .Recording || a.phase is .Starting
+            let rec = v.style(ui.Style {
+                corners: .Capsule, bg: .Some(if live { p.tint } else { p.red }), hover_opacity: .Some(0.88)
+                pad: ui.Insets { left: 13.0, right: 15.0, top: 0.0, bottom: 0.0 }, animate: true
+            })
+            let (sym, label, msg) = match a.phase {
+                .Idle => ("record.circle.fill", "Record", Msg.Record)
+                .Counting => ("xmark", "Starting in ${count_left(a)}", Msg.CancelPick)
+                .Starting => ("stop.fill", "Starting…", Msg.Record)
+                .Recording => ("stop.fill", clock(a.elapsed), Msg.Record)
+                .Stopping => ("hourglass", "Saving…", Msg.Record)
+                .Scanning => ("hourglass", "Scanning ${(a.scan.progress() * 100.0).to_u64()}%", Msg.Record)
+                .Reviewing => ("eye", "Review…", Msg.ShowHome)
+                .Exporting => ("hourglass", "Exporting ${(a.ex.progress() * 100.0).to_u64()}%", Msg.Record)
+            }
+            v.row("rec", ui.Box { w: .Hug, h: .Fixed { pt: 38.0 }, gap: 8.0, align: .Center, style: rec }) { mut v =>
+                v.on_click(msg)
+                if live {
+                    let dot = v.style(ui.Style { corners: .Circle, bg: .Some(p.red) })
+                    v.rect("dot", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: dot })
+                    say(mut v, "l", label, 14.0, ui.FACE_SEMIBOLD, p.red)
+                    icon(mut v, "i", sym, 12.0, p.red)
+                } else {
+                    icon(mut v, "i", sym, 14.0, p.text)
+                    say(mut v, "l", label, 14.0, ui.FACE_SEMIBOLD, p.text)
+                }
+            }
+            bar_rule(mut v, "r1")
+            if a.phase is .Recording {
+                tool(mut v, "blur", "eye.slash", a.picking, .Blur)
+                tool(mut v, "draw", "pencil.tip.crop.circle", a.drawing, .Draw)
+                bar_rule(mut v, "r2")
+            }
+            tool(mut v, "mic", if a.mic { "mic.fill" } else { "mic.slash.fill" }, !a.mic, .Mic)
+            tool(mut v, "sys", if a.system { "speaker.wave.2.fill" } else { "speaker.slash.fill" }, !a.system, .System)
+            tool(mut v, "cam", if a.settings.look.camera.enabled { "web.camera.fill" } else { "web.camera" }, a.settings.look.camera.enabled, .Camera { act: .Toggle })
+            bar_rule(mut v, "r3")
+            tool(mut v, "hide", "chevron.down", false, .ToggleBar)
+        }
+    }
+}
+
+/// The big number counting down to the recording, with a ring running out.
+fn draw_countdown(a: App, mut v: ui.View<Msg>) {
+    let p = pal()
+    let left = std.num.max(a.count_left, 0.0)
+    let frac = if a.count_total > 0.0 { (left / a.count_total).to_f32() } else { 0.0 }
+    v.col("cd", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        let disc = v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.srgb(14, 14, 16, 0.86)), shadow_blur: 18.0, shadow_alpha: 0.45 })
+        v.stack("disc", ui.Box { w: .Fixed { pt: 210.0 }, h: .Fixed { pt: 210.0 }, style: disc }) { mut v =>
+            v.canvas("ring", ui.Size { w: 210.0, h: 210.0 }) { mut c, _t =>
+                let o = ui.canvas.Pt.new(105.0, 105.0)
+                c.arc(o, 94.0, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 6.0, ink: ui.Color.srgb(255, 255, 255, 0.12) })
+                if frac > 0.0 { c.arc(o, 94.0, -1.5708, -1.5708 + 6.2832 * frac, ui.canvas.StrokeStyle { width: 6.0, ink: p.red }) }
+            }
+            v.col("words", ui.Box { w: .Fill, h: .Fill, gap: 2.0, align: .Center, justify: .Center }) { mut v =>
+                say(mut v, "n", "${count_left(a)}", 88.0, ui.FACE_BOLD, p.text)
+                say(mut v, "c", "${combo_label(a.settings.hotkeys.record)} to cancel", 12.0, ui.FACE_MEDIUM, p.muted)
+            }
+        }
+    }
+}
+
+/// Whole seconds left on the countdown (at least 1 while it runs).
+fn count_left(a: App) -> u64 {
+    let s = std.num.max(a.count_left, 0.0)
+    std.num.max((s + 0.999).to_u64(), 1)
+}
+
+/// The Settings page's content for the selected tab.
+fn draw_settings(a: App, mut v: ui.View<Msg>, head: ui.StyleId, muted: ui.StyleId) {
+    let k = a.settings.hotkeys
+    match a.tab {
+        .General => section(mut v, "s-gen", "slider.horizontal.3", "General", "How Vein starts and stays out of the way.") { mut v =>
+            row_switch(mut v, "login", "Launch at login", "Vein waits in the background and the menu bar for a hotkey", a.login, .Login)
+            row_switch(mut v, "bar", "Floating toolbar", "The controls at the bottom of the screen. ${combo_label(k.toolbar)} shows or hides them", a.bar, .ToggleBar)
+            row_button(mut v, "file", "Settings file", clip(a.settings_file, 60), "Open", .EditKeys)
+        }
+        .Recording => section(mut v, "s-rec", "video", "Recording", "How recordings start and where they go.") { mut v =>
+            row_choice(mut v, "count", "Countdown before recording", "A timer counts down on the screen first", countdown_label(a.settings.countdown), .Countdown)
+            row_button(mut v, "folder", "Recordings folder", clip(a.out, 60), "Show", .ShowFolder)
+            row_value(mut v, "blur", "Blur secrets", "After every recording", false)
+        }
+        .Audio => section(mut v, "s-aud", "speaker.wave.2", "Audio", "Each source is its own track, mixed when exporting.") { mut v =>
+            row_switch(mut v, "mic", "Microphone", if a.mic_name.len() > 0 { a.mic_name.clone() } else { "Default microphone" }, a.mic, .Mic)
+            row_switch(mut v, "sys", "System audio", "Sound from the apps on this computer", a.system, .System)
+        }
+        .Camera => {
+            // -- settings: camera --
+            draw_camera_settings(a.settings.look.camera, mut v, head, muted)
+        }
+        .Output => section(mut v, "s-out", "square.and.arrow.up", "Output", "How recordings are exported. More on the Presets page.") { mut v =>
+            row_choice(mut v, "preset", "Preset", preset_detail(a.settings.preset), preset_title(a.settings.preset), .NextPreset)
+            row_value(mut v, "format", "Format", "MP4", false)
+            row_value(mut v, "where", "Saved to", clip(a.out, 50), false)
+        }
+        .Shortcuts => section(mut v, "s-keys", "keyboard", "Shortcuts", "Work from any app. Click one, then press the new keys (with ⌃, ⌥ or ⌘).") { mut v =>
+            for n in 0..KEY_ROWS.len() {
+                let wait = a.listening == n.to_i64()
+                row_key(mut v, "k$n", KEY_ROWS[n], if wait { "Press keys…" } else { combo_label(hotkey(k, n)) }, wait, .SetKey { i: n.to_u32() })
+            }
+            if a.status.len() > 0 && a.listening >= 0 { row_value(mut v, "why", a.status, "", false) }
+        }
+        .Appearance => {
+            // -- settings: cursor --
+            draw_cursor_settings(a, mut v, head)
+
+            // -- settings: background --
+            draw_backdrop_settings(a, mut v, head, muted)
+
+            // -- settings: keys --
+            let ks = a.settings.look.keys
+            section(mut v, "s-ks", "keyboard.badge.eye", "Keystrokes", "Show the keys you press in the video.") { mut v =>
+                row_switch(mut v, "ks-on", "Show keystrokes", "Needs Input Monitoring permission. Never shown in password fields", ks.enabled, .KeysShow)
+                row_choice(mut v, "mode", "Show", "Every key, or only shortcuts like ⌘C", if ks.mode == "shortcuts" { "Shortcuts only" } else { "Every key" }, .KeysMode)
+                row_choice(mut v, "place", "Position", "Font, colours and timing are in settings.json", ks.position, .KeysPlace)
+            }
+
+            // -- settings: zoom --
+            draw_zoom_settings(a, mut v, head, muted)
+        }
+    }
+}
+
+fn draw_review(a: App, mut v: ui.View<Msg>) {
+    let p = pal()
+    let root = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets { left: 22.0, right: 22.0, top: 40.0, bottom: 20.0 } })
+    v.col("root", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
+        v.row("head", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+            tile(mut v, "tile", "eye.slash", 42.0)
+            v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                say(mut v, "t", "Blur these in the video?", 17.0, ui.FACE_SEMIBOLD, p.text)
+                say(mut v, "s", "Seen on screen while recording. Switch off any that aren't secret.", 12.5, ui.FACE_REGULAR, p.muted)
+            }
+        }
+        let card = v.style(ui.Style { bg: .Some(p.card), border_w: 1.0, border: .Some(p.line), radius: 14.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 4.0 } })
+        v.scroll("list", ui.Box { h: .Fill, style: card }) { mut v =>
+            for i in 0..a.groups.len() {
+                let g = a.groups[i]
+                row_switch(mut v, "k$i", "${g.kind.label()}  ${mask(g.text)}", "On screen ${clock(g.first)}–${clock(g.last)}", a.keep[i], .Keep { i })
+            }
+        }
+        v.row("go", ui.Box { justify: .End }) { mut v => primary(mut v, "export", "square.and.arrow.up", "Export", 180.0, .ExportNow) }
+    }
+}
+
+fn outline(mut c: ui.canvas.Ctx, r: Rect, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: 3.0, ink }
+    let x0 = r.x.to_f32()
+    let y0 = r.y.to_f32()
+    let x1 = (r.x + r.w).to_f32()
+    let y1 = (r.y + r.h).to_f32()
+    c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), st)
+    c.line(ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), st)
+    c.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), st)
+    c.line(ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0, y0), st)
+}
+
+/// Recording pixels -> overlay points.
+fn to_points(a: App, r: Rect) -> Rect {
+    let k = a.s.tl.scale
+    Rect { x: r.x / k + a.area[4], y: r.y / k + a.area[5], w: r.w / k, h: r.h / k }
+}
+
+/// Overlay points -> recording pixels.
+fn to_pixels(a: App, r: Rect) -> Rect {
+    let k = a.s.tl.scale
+    Rect { x: (r.x - a.area[4]) * k, y: (r.y - a.area[5]) * k, w: r.w * k, h: r.h * k }
+}
+
+/// Outlines of the active blur boxes (red), the zoom (blue) and the box being dragged (white).
+/// Only we see them: the recording leaves our windows out.
+fn draw_marks(a: App, mut v: ui.View<Msg>, picking: bool) {
+    let dim = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, if picking { 0.25 } else { 0.0 })) })
+    let size = ui.Size { w: a.area[2].to_f32(), h: a.area[3].to_f32() }
+    v.col("marks", ui.Box { w: .Fill, h: .Fill, style: dim }) { mut v =>
+        if picking {
+            v.key(.Escape, ui.Mods {}, .Blur)
+            v.on_drag { e => .Some(Msg.Drag {
+                start: e.kind is .Start, end: e.kind is .End || e.kind is .Cancel
+                x: e.x, y: e.y, sx: e.start_x, sy: e.start_y
+            }) }
+        }
+        v.canvas("c", size) { mut c, _t =>
+            for b in a.s.tl.blurs {
+                if b.end >= a.elapsed { outline(mut c, to_points(a, b.at), ui.Color.srgb(255, 69, 58, 0.9)) }
+            }
+            if a.zoom is .Some(z) { outline(mut c, to_points(a, a.settings.look.zoom.outline(a.s.tl, z, a.elapsed)), ui.Color.srgb(10, 132, 255, 0.9)) }
+            if a.drag is .Some(r) { outline(mut c, r, ui.Color.srgb(255, 255, 255, 0.95)) }
+            if !picking {
+                let i: u64 = 0
+                for m in a.s.tl.marks {
+                    let edited = a.selected == .Some(i) && a.edit is .Some(_)
+                    if m.end > a.elapsed && !edited { stroke(mut c, a, m) }
+                    i += 1
+                }
+                if a.edit is .Some(e) { stroke(mut c, a, e) }
+                if a.live is .Some(l) { stroke(mut c, a, l) }
+            }
+        }
+    }
+}
+
+fn rgb(c: u32, alpha: f32) -> ui.Color {
+    ui.Color.srgb(((c >> 16) & 255).to_u8(), ((c >> 8) & 255).to_u8(), (c & 255).to_u8(), alpha)
+}
+
+fn pt(a: App, x: f64, y: f64) -> ui.canvas.Pt {
+    let k = a.s.tl.scale
+    ui.canvas.Pt.new((x / k + a.area[4]).to_f32(), (y / k + a.area[5]).to_f32())
+}
+
+/// Draws a mark on an overlay as it will look in the video.
+fn stroke(mut c: ui.canvas.Ctx, a: App, m: Mark) {
+    let st = ui.canvas.StrokeStyle { width: std.f64.max(m.width / a.s.tl.scale, 1.0).to_f32(), ink: rgb(m.rgb, 1.0) }
+    for line in m.outline() {
+        if line.len() == 1 {
+            let p = pt(a, line[0].x, line[0].y)
+            c.line(p, ui.canvas.Pt.new(p.x + 0.1, p.y), st)
+        }
+        for i in 1..line.len() { c.line(pt(a, line[i - 1].x, line[i - 1].y), pt(a, line[i].x, line[i].y), st) }
+    }
+}
+
+/// The drawing layer: catches the mouse, and shows the selection's box and handles.
+fn draw_canvas(a: App, mut v: ui.View<Msg>) {
+    let faint = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 0.04)) })
+    let size = ui.Size { w: a.area[2].to_f32(), h: a.area[3].to_f32() }
+    v.col("draw", ui.Box { w: .Fill, h: .Fill, style: faint }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Draw)
+        v.key(.Delete, ui.Mods {}, .DeleteMark)
+        v.key(.Backspace, ui.Mods {}, .DeleteMark)
+        v.on_drag { e => .Some(Msg.Sketch {
+            start: e.kind is .Start, end: e.kind is .End || e.kind is .Cancel
+            x: e.x, y: e.y, sx: e.start_x, sy: e.start_y
+        }) }
+        v.canvas("c", size) { mut c, _t =>
+            let sel = selected_mark(a) ?? return
+            let r = to_points(a, sel.bounds())
+            outline(mut c, r, ui.Color.srgb(255, 255, 255, 0.8))
+            for i in 0..4u64 {
+                let p = r.corner(i)
+                outline(mut c, Rect { x: p.x - 4.0, y: p.y - 4.0, w: 8.0, h: 8.0 }, ui.Color.srgb(10, 132, 255, 1.0))
+            }
+        }
+    }
+}
+
+fn tool_button(a: App, mut v: ui.View<Msg>, key: str, sym: str, tool_: DrawTool) {
+    tool(mut v, key, sym, a.tool == tool_, .UseTool { tool: tool_ })
+}
+
+fn draw_palette(a: App, mut v: ui.View<Msg>) {
+    let p = pal()
+    let root = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(20, 20, 23, 0.96)), border_w: 1.0, border: .Some(ui.Color.srgb(255, 255, 255, 0.10))
+        radius: 18.0, pad: ui.Insets.all(7.0)
+    })
+    let line = v.style(ui.Style { bg: .Some(ui.Color.srgb(255, 255, 255, 0.10)) })
+    v.col("tools", ui.Box { w: .Fill, h: .Fill, gap: 3.0, align: .Center, style: root }) { mut v =>
+        tool_button(a, mut v, "pen", "pencil.tip", .Pen)
+        tool_button(a, mut v, "line", "line.diagonal", .Line)
+        tool_button(a, mut v, "arrow", "arrow.up.right", .Arrow)
+        tool_button(a, mut v, "box", "rectangle", .Box)
+        tool_button(a, mut v, "ellipse", "circle", .Ellipse)
+        tool_button(a, mut v, "select", "cursorarrow", .Select)
+        tool_button(a, mut v, "erase", "eraser", .Eraser)
+        v.rect("l1", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 1.0 }, style: line })
+        for i in 0..INKS.len() {
+            let on = a.ink == i
+            let ring = v.style(ui.Style { corners: .Circle, border_w: 2.0, border: .Some(if on { ui.Color.srgb(255, 255, 255, 0.95) } else { ui.Color.clear() }), pad: ui.Insets.all(3.0), animate: true })
+            v.col("ink$i", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: ring }) { mut v =>
+                v.on_click(.Ink { i })
+                let dot = v.style(ui.Style { corners: .Circle, bg: .Some(rgb(INKS[i], 1.0)), border_w: 1.0, border: .Some(ui.Color.srgb(255, 255, 255, 0.2)) })
+                v.rect("d", ui.Box { w: .Fill, h: .Fill, style: dot })
+            }
+        }
+        v.rect("l2", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 1.0 }, style: line })
+        let wst = v.style(ui.Style { radius: 11.0, hover_bg: .Some(ui.Color.srgb(255, 255, 255, 0.09)) })
+        v.col("width", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: wst }) { mut v =>
+            v.on_click(.Width)
+            say(mut v, "w", "${WIDTHS[a.width].to_u64()}pt", 11.0, ui.FACE_SEMIBOLD, p.text)
+        }
+        tool(mut v, "del", "trash", false, if a.selected is .Some(_) { Msg.DeleteMark } else { Msg.ClearMarks })
+        tool(mut v, "done", "checkmark", true, .Draw)
+    }
+}
+
+/// The selected mark, as it looks now (mid-drag edits included).
+fn selected_mark(a: App) -> Option<Mark> {
+    if a.edit is .Some(e) { return .Some(e.clone()) }
+    let i = a.selected ?? return .None
+    if i < a.s.tl.marks.len() && a.s.tl.marks[i].end == OPEN { .Some(a.s.tl.marks[i].clone()) } else { .None }
+}
+
+/// Ends mark `i` now; the video stops showing it from here.
+fn retire(mut a: App, i: u64) needs { Rec } {
+    if i < a.s.tl.marks.len() && a.s.tl.marks[i].end == OPEN { a.s.tl.marks[i].end = Rec.now() }
+}
+
+/// The topmost mark still on screen under a point (recording pixels).
+fn mark_at(a: App, x: f64, y: f64) -> Option<u64> {
+    let slop = SLOP * a.s.tl.scale
+    let i = a.s.tl.marks.len()
+    while i > 0 {
+        i -= 1
+        let m = a.s.tl.marks[i]
+        if m.end == OPEN && m.hit(x, y, slop) { return .Some(i) }
+    }
+    .None
+}
+
+/// A drag on the drawing layer, in overlay points.
+priv fn sketch(mut a: App, start: bool, end: bool, x: f32, y: f32, sx: f32, sy: f32) needs { Rec } {
+    let k = a.s.tl.scale
+    let px = (x.to_f64() - a.area[4]) * k
+    let py = (y.to_f64() - a.area[5]) * k
+    let now = Rec.now()
+    let ink = Ink { x: px, y: py, t: now }
+    match a.tool {
+        .Select => {
+            if start {
+                let sx_px = (sx.to_f64() - a.area[4]) * k
+                let sy_px = (sy.to_f64() - a.area[5]) * k
+                a.grab = .Nothing
+                if selected_mark(a) is .Some(m) {
+                    if handle_at(m.bounds(), sx_px, sy_px, SLOP * k) is .Some(c) { a.grab = .Corner { i: c } }
+                }
+                if a.grab is .Nothing {
+                    a.selected = mark_at(a, sx_px, sy_px)
+                    if a.selected is .Some(_) { a.grab = .Move }
+                }
+            }
+            let i = a.selected ?? return
+            let m = a.s.tl.marks[i].clone()
+            let sxp = (sx.to_f64() - a.area[4]) * k
+            let syp = (sy.to_f64() - a.area[5]) * k
+            a.edit = match a.grab {
+                .Nothing => .None
+                .Move => .Some(m.moved(px - sxp, py - syp))
+                .Corner { i: c } => .Some(m.resized(drag_corner(m.bounds(), c, px, py)))
+            }
+            if end {
+                // A real change ends the old version and starts the edited one.
+                if a.edit is .Some(e) && e != m {
+                    retire(mut a, i)
+                    let next = Mark { tool: e.tool, pts: e.pts.clone(), rgb: e.rgb, width: e.width, start: now, end: OPEN }
+                    a.s.tl.marks.push(next)
+                    a.selected = .Some(a.s.tl.marks.len() - 1)
+                }
+                a.edit = .None
+                a.grab = .Nothing
+            }
+        }
+        .Eraser => {
+            if mark_at(a, px, py) is .Some(i) { retire(mut a, i) }
+            a.selected = .None
+        }
+        _ => {
+            let tool = match a.tool {
+                .Line => Tool.Line
+                .Arrow => Tool.Arrow
+                .Box => Tool.Rect
+                .Ellipse => Tool.Ellipse
+                _ => Tool.Pen
+            }
+            if start || a.live is .None {
+                a.selected = .None
+                let first = Ink { x: (sx.to_f64() - a.area[4]) * k, y: (sy.to_f64() - a.area[5]) * k, t: now }
+                let pts: Vec<Ink> = [first]
+                if tool != Tool.Pen { pts.push(first) }
+                a.live = .Some(Mark { tool, pts, rgb: INKS[a.ink], width: WIDTHS[a.width] * k, start: now, end: OPEN })
+            }
+            if a.live is .Some(l) {
+                let next = l.clone()
+                if tool == Tool.Pen { next.pts.push(ink) } else { next.pts[1] = ink }
+                a.live = .Some(next)
+            }
+            if end {
+                if a.live is .Some(l) {
+                    let r = l.bounds()
+                    // A shape needs some size; a pen click is a dot.
+                    if tool == Tool.Pen || r.w + r.h > 4.0 * k { a.s.tl.marks.push(l.clone()) }
+                }
+                a.live = .None
+            }
+        }
+    }
+}
+
+/// Lists the displays and windows again and starts taking shots of what the Record page shows.
+fn refresh_targets(mut a: App) needs { Rec } {
+    a.targets = targets()
+    a.shots = Vec.filled(a.targets.len(), Shot {})
+    a.wanted.clear()
+    if a.window >= a.targets.len() || !a.targets[a.window].window {
+        a.window = 0
+        for i in 0..a.targets.len() {
+            if a.targets[i].window {
+                a.window = i
+                break
+            }
+        }
+    }
+    let buf = Vec.zeroed_u8(512)
+    let n = Rec.mic_name(mut buf)
+    a.mic_name = std.text.from_utf8_slice(buf.slice(0, n)) ?? ""
+    want_shots(mut a)
+}
+
+/// Asks for a shot of target `i`, `maxw` pixels wide; `run_app` collects it.
+fn want(mut a: App, i: u64, maxw: u32) needs { Rec } {
+    for w in a.wanted { if w == i { return } }
+    Rec.shoot(i.to_u32(), maxw)
+    a.wanted.push(i)
+}
+
+/// The shots the Record page shows: the chosen display, or every window.
+fn want_shots(mut a: App) needs { Rec } {
+    if a.capture is .Window {
+        for i in 0..a.targets.len() {
+            if a.targets[i].window && a.shots[i].w == 0 { want(mut a, i, 320) }
+        }
+    } else if chosen_display(a) is .Some(i) {
+        want(mut a, i, 1000)
+    }
+}
+
+/// Home's uploaded pictures die with its window.
+fn forget_pictures(mut a: App) {
+    for i in 0..a.shots.len() { a.shots[i] = Shot {} }
+    a.wanted.clear()
+    for i in 0..a.files.len() {
+        a.files[i].tw = 0
+        a.files[i].tried = false
+    }
+}
+
+fn hide_home(mut a: App) {
+    a.home = false
+    forget_pictures(mut a)
+}
+
+fn show_page(mut a: App, page: Page) needs { Rec, std.sys.Fs } {
+    a.home = true
+    a.page = page
+    if page is .Record { refresh_targets(mut a) }
+    if page is .Recordings { refresh_files(mut a) }
+}
+
+/// Lists the recordings again, keeping the thumbnails already made.
+fn refresh_files(mut a: App) needs { std.sys.Fs } {
+    let fresh = list_recordings(a.out)
+    for i in 0..fresh.len() {
+        for f in a.files {
+            if f.path == fresh[i].path && f.bytes == fresh[i].bytes {
+                fresh[i].thumb = f.thumb
+                fresh[i].tw = f.tw
+                fresh[i].th = f.th
+                fresh[i].secs = f.secs
+                fresh[i].tried = f.tried
+            }
+        }
+    }
+    a.files = fresh
+}
+
+/// A display's AppKit frame as an overlay area (the main screen when it's not known).
+fn frame_of(a: App, t: Target) -> Vec<f64> {
+    if t.frame.len() == 4 { return [t.frame[0], t.frame[1], t.frame[2], t.frame[3], 0.0, 0.0] }
+    [0.0, 0.0, a.screen_w, a.screen_h, 0.0, 0.0]
+}
+
+/// Records what the Record page has selected (after the countdown, or the area drag).
+fn go(mut a: App) needs { Rec, Cam, Keys, std.sys.Fs } {
+    if a.targets.len() == 0 { refresh_targets(mut a) }
+    if a.targets.len() == 0 {
+        a.status = "Allow Screen Recording for Vein in System Settings, then try again"
+        let _ = Rec.start(std.bytes.of_str("x"), 0, 0, 0, 0, 0)  // shows the permission prompt
+        return
+    }
+    let d = chosen_display(a) ?? 0
+    match a.capture {
+        .Window => {
+            if a.window < a.targets.len() && a.targets[a.window].window {
+                let t = a.targets[a.window].clone()
+                let screen = a.targets[d].clone()
+                count_then_start(mut a, t, screen)
+            } else {
+                a.status = "There's no window to record"
+            }
+        }
+        .Screen => {
+            let t = a.targets[d].clone()
+            count_then_start(mut a, t.clone(), t)
+        }
+        .Area => {
+            let t = a.targets[d].clone()
+            a.area = frame_of(a, t)
+            a.pending = t
+            a.regioning = true
+            a.picking = true
+            a.drag = .None
+            hide_home(mut a)
+            a.status = "Drag over the part to record (Esc cancels)"
+        }
+    }
+}
+
+/// Starts `what` now, or after the countdown shown on `screen`.
+fn count_then_start(mut a: App, what: Target, screen: Target) needs { Rec, Cam, Keys, std.sys.Fs } {
+    hide_home(mut a)
+    let n = a.settings.countdown.to_f64()
+    if n <= 0.0 {
+        start(mut a, what)
+        return
+    }
+    a.area = frame_of(a, screen)
+    a.pending = what.clone()
+    a.count_total = n
+    a.count_left = n
+    a.count_end = Rec.now() + n
+    a.phase = .Counting
+}
+
+/// Stops the countdown or the area drag, back to the Record page.
+fn cancel(mut a: App) needs { Rec, std.sys.Fs } {
+    a.phase = .Idle
+    a.regioning = false
+    a.picking = false
+    a.drag = .None
+    a.status = ""
+    show_page(mut a, .Record)
+}
+
+fn save(mut a: App) needs { std.sys.Fs, std.sys.Env } {
+    save_settings(a.settings) catch { std.sys.IoError { path, .. } => a.status = "can't write $path" }
+}
+
+fn start(mut a: App, what: Target) needs { Rec, Cam, Keys, std.sys.Fs } {
+    let buf = Vec.zeroed_u8(32)
+    let n = Rec.stamp(mut buf)
+    let name = std.text.from_utf8_slice(buf.slice(0, n)) ?? "recording"
+    let audio = (if a.system { AUDIO_SYSTEM } else { 0 }) | (if a.mic { AUDIO_MIC } else { 0 })
+    try {
+        a.s = Session.begin(std.path.join(a.out, name), audio, what, a.settings.look.clone())?
+        a.s.keys.hide(a.settings.hotkeys)
+        a.phase = .Starting
+        a.status = "Starting…"
+    } catch {
+        Failed { why } => { a.status = why; a.phase = .Idle }
+        std.sys.IoError { path, .. } => { a.status = "can't write $path"; a.phase = .Idle }
+    }
+}
+
+fn end_zoom(mut a: App) needs { Rec } {
+    if a.zoom is .Some(z) { a.s.tl.zooms.push(Span { start: z.start, end: Rec.now(), at: z.at }) }
+    a.zoom = .None
+    a.zoom_held = false
+}
+
+fn stop(mut a: App) needs { Rec, Cam, Keys } {
+    end_zoom(mut a)
+    a.drawing = false
+    a.live = .None
+    a.edit = .None
+    a.selected = .None
+    a.picking = false
+    a.drag = .None
+    a.s.stop()
+    a.phase = .Stopping
+    a.status = "Saving…"
+}
+
+priv fn begin_zoom(mut a: App, held: bool) needs { Rec, Keys } {
+    a.s.poll()
+    a.zoom = .Some(Span { start: Rec.now(), end: OPEN, at: zoom_around(a.s.tl) })
+    a.zoom_held = held
+}
+
+priv fn drag(mut a: App, start: bool, end: bool, x: f32, y: f32, sx: f32, sy: f32) needs { Rec, Cam, Keys, std.sys.Fs } {
+    let r = rect_between(sx.to_f64(), sy.to_f64(), x.to_f64(), y.to_f64())
+    if !end {
+        a.drag = if start { .None } else { .Some(r) }
+        return
+    }
+    a.picking = false
+    a.drag = .None
+    if a.regioning {
+        a.regioning = false
+        if r.w < 32.0 || r.h < 32.0 {
+            cancel(mut a)
+            a.status = "That area was too small: drag over the part to record"
+            return
+        }
+        Rec.crop(r.x, r.y, r.w, r.h)
+        let t = a.pending.clone()
+        t.part = true
+        let screen = a.pending.clone()
+        count_then_start(mut a, t, screen)
+        return
+    }
+    if r.w > 6.0 && r.h > 6.0 && a.phase is .Recording {
+        a.s.tl.blurs.push(Span { start: Rec.now(), end: OPEN, at: to_pixels(a, r) })
+        a.status = "Blurred: it stays until the end"
+    }
+}
+
+/// Adds the kept finds to the blurs, saves them and starts exporting.
+fn begin_export(mut a: App) needs { Media, Cam, Keys, Pics, std.sys.Fs } {
+    for f in a.scan.found {
+        for gi in 0..a.groups.len() {
+            if a.groups[gi].kind == f.kind && a.groups[gi].text == f.text && a.keep[gi] { a.s.tl.blurs.push(f.span()) }
+        }
+    }
+    a.scan = Scanner {}
+    let out = "${a.s.dir}.mp4"
+    try {
+        std.sys.write_text(std.path.join(a.s.dir, "events.json"), std.json.encode(a.s.tl))?
+        let pr = preset(a.settings.preset) catch { Failed { .. } => Preset {} }
+        a.ex = Exporter.open(a.s.dir, out, ExportOpts { preset: pr, look: a.settings.look.clone() })?
+        a.phase = .Exporting
+    } catch {
+        Failed { why } => { a.status = why; a.phase = .Idle }
+        std.sys.IoError { path, .. } => { a.status = "can't use $path"; a.phase = .Idle }
+        std.json.Bad { .. } => { a.status = "events.json isn't valid"; a.phase = .Idle }
+        std.Malformed { .. } => { a.status = "events.json isn't valid"; a.phase = .Idle }
+    }
+}
+
+/// While the zoom follows its hotkey: a quick release was a tap (stay zoomed), a later one
+/// ends the zoom.
+fn follow_zoom_key(mut a: App) needs { Rec } {
+    if !a.zoom_held { return }
+    let z = a.zoom ?? return
+    let code = (parse_combo(a.settings.hotkeys.zoom) ?? Combo { code: 6, mods: ui.Mods {} }).code
+    if Rec.key_down(code) != 0 { return }
+    if a.elapsed - z.start < TAP {
+        a.zoom_held = false
+        a.status = "Zoomed: press ${combo_label(a.settings.hotkeys.zoom)} again to zoom out"
+    } else {
+        end_zoom(mut a)
+    }
+}
+
+fn tick(mut a: App) needs { Rec, Media, Ocr, Cam, Keys, Pics, std.sys.Fs } {
+    let st = Rec.state()
+    match a.phase {
+        .Idle => {
+            // Keep the preview live, about every 1.5 s.
+            a.idle_ticks += 1
+            if a.home && a.page is .Record && !(a.capture is .Window) && a.wanted.len() == 0 && a.idle_ticks % 6 == 0 {
+                if chosen_display(a) is .Some(i) { want(mut a, i, 1000) }
+            }
+        }
+        .Counting => {
+            a.count_left = a.count_end - Rec.now()
+            if a.count_left <= 0.0 {
+                a.phase = .Idle
+                let t = a.pending.clone()
+                start(mut a, t)
+            }
+        }
+        .Starting => {
+            if st == RECORDING {
+                a.phase = .Recording
+                a.status = "Recording"
+                if a.s.keys.asked && !a.s.keys.on { a.status = "Recording without keystrokes: allow Input Monitoring for Vein in System Settings" }
+                // Switches flipped while it was starting.
+                Rec.mute(0, if a.system { 0 } else { 1 })
+                Rec.mute(1, if a.mic { 0 } else { 1 })
+                Rec.area(mut a.area)
+            } else if st < 0i32 {
+                a.phase = .Idle
+                a.status = state_error(st)
+            }
+        }
+        .Recording => {
+            a.s.poll()
+            a.elapsed = Rec.now()
+            Rec.area(mut a.area)
+            follow_zoom_key(mut a)
+            if st != RECORDING { stop(mut a) }
+        }
+        .Stopping => {
+            if st == DONE || st < 0i32 {
+                a.s.save() catch { std.sys.IoError { path, .. } => a.status = "can't write $path" }
+                a.status = if st < 0i32 { state_error(st) } else { "Looking for secrets…" }
+                a.groups.clear()
+                a.keep.clear()
+                a.scan = Scanner.open(a.s.dir, a.s.tl.duration) catch {
+                    Failed { why } => {
+                        a.status = why
+                        Scanner {}
+                    }
+                }
+                a.phase = .Scanning
+            }
+        }
+        .Scanning => {
+            // ponytail: work runs in slices on the UI thread (each text-recognition pass can
+            // take ~0.1-0.4 s); move it to a worker task if the windows feel sticky.
+            let until = Rec.now() + SLICE
+            let done = a.scan.duration == 0.0
+            while !done && Rec.now() < until {
+                done = a.scan.step() catch {
+                    Failed { why } => {
+                        a.status = why
+                        true
+                    }
+                }
+            }
+            if done {
+                a.groups = groups(a.scan.found)
+                a.keep = Vec.filled(a.groups.len(), true)
+                if a.groups.len() == 0 {
+                    begin_export(mut a)
+                } else {
+                    a.phase = .Reviewing
+                    a.status = "Found ${a.groups.len()} things to blur"
+                }
+            }
+        }
+        .Reviewing => {}
+        .Exporting => {
+            let until = Rec.now() + SLICE
+            let done = false
+            while !done && Rec.now() < until {
+                done = a.ex.step(1) catch {
+                    Failed { why } => {
+                        a.status = why
+                        a.phase = .Idle
+                        return
+                    }
+                }
+            }
+            if done {
+                a.status = "Saved ${a.ex.out}"
+                a.phase = .Idle
+                a.elapsed = 0.0
+                a.ex = Exporter {}
+                show_page(mut a, .Recordings)
+            }
+        }
+    }
+}
+
+fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Rec, Media, Ocr, Cam, Keys, Pics, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    match msg {
+        .Record => {
+            if a.regioning || a.phase is .Counting { cancel(mut a) }
+            else if a.phase is .Idle { if a.home && a.page is .Record { go(mut a) } else { show_page(mut a, .Record) } }
+            else if a.phase is .Recording || a.phase is .Starting { stop(mut a) }
+        }
+        .Start => {
+            if a.regioning || a.phase is .Counting { cancel(mut a) }
+            else if a.phase is .Idle { go(mut a) }
+            else if a.phase is .Recording || a.phase is .Starting { stop(mut a) }
+        }
+        .Pick { i } => { if i < a.targets.len() && a.targets[i].window { a.window = i } }
+        .CancelPick => { if a.regioning || a.phase is .Counting { cancel(mut a) } }
+        .Mode { mode } => {
+            a.capture = mode
+            want_shots(mut a)
+        }
+        .NextDisplay => {
+            a.display += 1
+            want_shots(mut a)
+        }
+        .Countdown => {
+            let i: u64 = 0
+            for j in 0..COUNTDOWNS.len() { if COUNTDOWNS[j] == a.settings.countdown { i = j } }
+            a.settings.countdown = COUNTDOWNS[(i + 1) % COUNTDOWNS.len()]
+            save(mut a)
+        }
+        .NextPreset => {
+            let i: u64 = 0
+            for j in 0..PRESETS.len() { if PRESETS[j] == a.settings.preset { i = j } }
+            a.settings.preset = PRESETS[(i + 1) % PRESETS.len()]
+            save(mut a)
+        }
+        .UsePreset { i } => {
+            if i < PRESETS.len() { a.settings.preset = PRESETS[i] }
+            save(mut a)
+        }
+        .SetTab { tab } => {
+            if a.listening >= 0 { stop_listening(mut a) }
+            a.tab = tab
+        }
+        .ShowFolder => {
+            std.sys.Fs.make_dir_all(a.out) catch { _ => {} }
+            Rec.open_path(std.bytes.of_str(a.out), 0)
+        }
+        .Tick => {
+            tick(mut a)
+            if a.listening >= 0 { take_key(mut a) }
+            let k = a.settings.hotkeys
+            let live = a.phase is .Recording || a.phase is .Starting
+            Rec.menu_update(if live { 1 } else { 0 }, a.elapsed, if a.bar { 1 } else { 0 }, std.bytes.of_str(combo_label(k.record)), std.bytes.of_str(combo_label(k.toolbar)))
+            let act = Rec.menu_take()
+            if act == 1 { on(mut a, .Record, mut cmds) }
+            else if act == 2 { a.bar = !a.bar }
+            else if act == 3 {
+                let page = a.page
+                show_page(mut a, page)
+            }
+            else if act == 4 { on(mut a, .Quit, mut cmds) }
+        }
+        .Blur => {
+            if a.regioning {
+                cancel(mut a)
+                return
+            }
+            if a.phase is .Recording {
+                a.picking = !a.picking
+                a.drag = .None
+                a.status = if a.picking { "Drag over what to hide (Esc cancels)" } else { "Recording" }
+            }
+        }
+        .Zoom => {
+            if !(a.phase is .Recording) { return }
+            // A held key repeats: only a press after a tap ends a zoom.
+            if a.zoom is .None { begin_zoom(mut a, true) } else if !a.zoom_held { end_zoom(mut a) }
+        }
+        .Mic => {
+            a.mic = !a.mic
+            Rec.mute(1, if a.mic { 0 } else { 1 })
+            if a.phase is .Recording { a.status = if a.mic { "Mic on" } else { "Mic off" } }
+        }
+        .System => {
+            a.system = !a.system
+            Rec.mute(0, if a.system { 0 } else { 1 })
+            if a.phase is .Recording { a.status = if a.system { "Sound on" } else { "Sound off" } }
+        }
+        .ToggleBar => a.bar = !a.bar
+        .HideBar => a.bar = false
+        .ShowHome => {
+            let page = a.page
+            show_page(mut a, page)
+        }
+        .CloseHome => hide_home(mut a)
+        .Go { page } => {
+            a.status = ""
+            if a.listening >= 0 { stop_listening(mut a) }
+            show_page(mut a, page)
+        }
+        .Open { i, reveal } => {
+            if i < a.files.len() { Rec.open_path(std.bytes.of_str(a.files[i].path), if reveal { 1 } else { 0 }) }
+        }
+        .Login => {
+            set_login(!a.login) catch {
+                Failed { why } => a.status = why
+                std.sys.IoError { path, .. } => a.status = "can't write $path"
+            }
+            a.login = login_on()
+        }
+        .EditKeys => {
+            let _ = load_settings()  // makes sure the file exists
+            Rec.open_path(std.bytes.of_str(settings_path()), 0)
+        }
+        .SetKey { i } => {
+            let was = a.listening
+            if was >= 0 { stop_listening(mut a) }
+            if was != i.to_i64() {
+                a.listening = i.to_i64()
+                a.status = ""
+                Rec.key_capture(1)
+            }
+        }
+        .Quit => {
+            // Never lose a recording: finish the file and the events before quitting.
+            if a.phase is .Starting || a.phase is .Recording { stop(mut a) }
+            if a.phase is .Stopping {
+                while Rec.state() == STOPPING || Rec.state() == 1i32 { Rec.sleep_ms(20) }
+                a.s.save() catch { std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("vein: can't save $path: $kind") }
+            }
+            // Close the decoder and any half-written export; the recording folder is complete.
+            if a.phase is .Scanning || a.phase is .Exporting { let _ = Media.finish() }
+            cmds.quit()
+        }
+        .Keep { i } => { if i < a.keep.len() { a.keep[i] = !a.keep[i] } }
+        .ExportNow => { if a.phase is .Reviewing { begin_export(mut a) } }
+        .Drag { start, end, x, y, sx, sy } => drag(mut a, start, end, x, y, sx, sy)
+        .Draw => {
+            if !(a.phase is .Recording) { return }
+            a.drawing = !a.drawing
+            a.picking = false
+            a.live = .None
+            a.edit = .None
+            a.status = if a.drawing { "Drawing: Esc or ✓ when done" } else { "Recording" }
+        }
+        .UseTool { tool } => {
+            a.tool = tool
+            if !(tool is .Select) { a.selected = .None }
+        }
+        .Ink { i } => {
+            a.ink = i
+            // Recolouring the selection is an edit too.
+            if a.selected is .Some(s) && selected_mark(a) is .Some(m) && a.phase is .Recording {
+                retire(mut a, s)
+                a.s.tl.marks.push(Mark { tool: m.tool, pts: m.pts.clone(), rgb: INKS[i], width: m.width, start: Rec.now(), end: OPEN })
+                a.selected = .Some(a.s.tl.marks.len() - 1)
+            }
+        }
+        .Width => a.width = (a.width + 1) % WIDTHS.len()
+        .DeleteMark => {
+            if a.selected is .Some(i) { retire(mut a, i) }
+            a.selected = .None
+        }
+        .ClearMarks => {
+            for i in 0..a.s.tl.marks.len() { retire(mut a, i) }
+            a.selected = .None
+        }
+        .Sketch { start, end, x, y, sx, sy } => { if a.drawing && a.phase is .Recording { sketch(mut a, start, end, x, y, sx, sy) } }
+        // -- on: cursor --
+        .CursorShow => cursor_option(mut a, msg)
+        .CursorPress => cursor_option(mut a, msg)
+        .CursorClick => cursor_option(mut a, msg)
+
+        // -- on: background --
+        .Background { edit } => edit_backdrop(mut a, edit)
+
+        // -- on: camera --
+        .Camera { act } => camera_on(mut a, act)
+
+        // -- on: keys --
+        .KeysShow => {
+            let k = a.settings.look.keys.clone()
+            k.enabled = !k.enabled
+            a.set_keys(k)
+            if k.enabled && Keys.request() == 0 { a.status = KEYS_ACCESS }
+        }
+        .KeysMode => {
+            let k = a.settings.look.keys.clone()
+            k.mode = k.next_mode()
+            a.set_keys(k)
+        }
+        .KeysPlace => {
+            let k = a.settings.look.keys.clone()
+            k.position = k.next_position()
+            a.set_keys(k)
+        }
+
+        // -- on: zoom --
+        .ZoomOption { edit } => zoom_option(mut a, edit)
+    }
+}
+
+/// Registers the hotkeys from the settings. Returns the combos that didn't parse or were
+/// taken by another app, for the status line.
+/// The Shortcuts tab's rows, in the order `hotkey` numbers them.
+priv const KEY_ROWS: [str; 7] = [
+    "Start or stop recording", "Zoom on the mouse (hold, or tap to stay zoomed)", "Blur a box", "Draw on the screen",
+    "Microphone on or off", "System audio on or off", "Show or hide the toolbar",
+]
+
+fn hotkey(k: Hotkeys, n: u64) -> str {
+    match n { 0 => k.record.clone(), 1 => k.zoom.clone(), 2 => k.blur.clone(), 3 => k.draw.clone(), 4 => k.mic.clone(), 5 => k.sound.clone(), _ => k.toolbar.clone() }
+}
+
+fn set_hotkey(mut k: Hotkeys, n: u64, c: str) {
+    let c = c.clone()
+    match n { 0 => k.record = c, 1 => k.zoom = c, 2 => k.blur = c, 3 => k.draw = c, 4 => k.mic = c, 5 => k.sound = c, _ => k.toolbar = c }
+}
+
+fn stop_listening(mut a: App) needs { Rec } {
+    Rec.key_capture(0)
+    a.listening = -1
+    a.keys_off = false
+    a.rekey = true
+}
+
+/// The keys pressed while a shortcut is waiting: Esc cancels; a good combination is saved to
+/// settings.json (keeping anything edited there by hand) and works at once.
+fn take_key(mut a: App) needs { Rec, std.sys.Fs, std.sys.Env } {
+    let mods: u32 = 0
+    let code = Rec.key_captured(mut mods)
+    if code < 0 { return }
+    let win = std.os.target() is .Windows
+    // Esc, with or without modifiers, keeps the shortcut it had.
+    if code.to_u32() == (if win { 27u32 } else { 53u32 }) {
+        a.status = ""
+        stop_listening(mut a)
+        return
+    }
+    let .Some(c) = combo_from(code.to_u32(), mods, win) else {
+        a.status = "Hold ⌃, ⌥ or ⌘ and press a letter, number or F-key. Esc cancels."
+        return
+    }
+    let n = a.listening.to_u64()
+    for m in 0..KEY_ROWS.len() {
+        if m != n && combo_label(hotkey(a.settings.hotkeys, m)) == combo_label(c) {
+            a.status = "${combo_label(c)} is already “${KEY_ROWS[m]}”. Try another."
+            return
+        }
+    }
+    let (s, why) = load_settings()
+    if why.len() > 0 {
+        a.status = why
+        stop_listening(mut a)
+        return
+    }
+    let keep = s
+    set_hotkey(mut keep.hotkeys, n, c.clone())
+    set_hotkey(mut a.settings.hotkeys, n, c)
+    save_settings(keep) catch { std.sys.IoError { path, .. } => a.status = "can't write $path" }
+    stop_listening(mut a)
+}
+
+test "every shortcut row reads and writes its own hotkey" {
+    let k = Hotkeys {}
+    for n in 0..KEY_ROWS.len() { set_hotkey(mut k, n, "cmd+$n") }
+    for n in 0..KEY_ROWS.len() { assert hotkey(k, n) == "cmd+$n" }
+    assert k.record == "cmd+0" && k.zoom == "cmd+1" && k.toolbar == "cmd+6"
+}
+
+fn register_hotkeys(mut w: ui.Window, k: Hotkeys) -> str needs { ui.WindowHost } {
+    for id in 1..HK_COUNT + 1 { let _ = w.unregister_hotkey(id) }
+    let combos = [k.record.clone(), k.blur.clone(), k.zoom.clone(), k.mic.clone(), k.sound.clone(), k.toolbar.clone(), k.draw.clone()]
+    let bad = ""
+    for i in 0..combos.len() {
+        let c = parse_combo(combos[i])
+        let ok = match c {
+            .Some(x) => w.register_hotkey(i.to_u32() + 1, x.code, x.mods)
+            .None => false
+        }
+        if !ok { bad = if bad.len() == 0 { combos[i].clone() } else { "$bad, ${combos[i]}" } }
+    }
+    if bad.len() == 0 { "" } else { "these hotkeys didn't work (unknown or taken): $bad" }
+}
+
+pub fn run_app(background: bool) -> u8 needs { ui.WindowHost, Rec, Media, Ocr, Cam, Keys, Pics, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    Rec.log_to_file()
+    let a = App { out: movies_dir(), background, bar: !background, home: !background }
+    let (s, why) = load_settings()
+    a.settings = s
+    a.status = why
+    a.login = login_on()
+    a.settings_file = settings_path()
+    // For screenshots while developing: VEIN_PAGE=recordings|presets|settings, VEIN_TAB=<n>.
+    let page = std.sys.Env.var("VEIN_PAGE") ?? ""
+    if page == "recordings" { a.page = .Recordings } else if page == "presets" { a.page = .Presets } else if page == "settings" { a.page = .Settings }
+    let tabs: Vec<Tab> = [.General, .Recording, .Audio, .Camera, .Output, .Shortcuts, .Appearance]
+    a.tab = tabs[std.num.min(std.num.parse_u64(std.sys.Env.var("VEIN_TAB") ?? "0") ?? 0, 6)]
+    a.files = list_recordings(a.out)
+    Rec.screen_points(mut a.screen_w, mut a.screen_h)
+    if a.home { refresh_targets(mut a) }
+    let pix = Vec.zeroed_u8(1000 * 1000 * 4)
+    let dims: Vec<u32> = [0, 0]
+    let info: Vec<f64> = [0.0, 0.0, 0.0]
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    while r.next(mut a, shell, draw, { mut s, move m, mut c => on(mut s, move m, mut c) }) {
+        if a.listening >= 0 && !a.keys_off && r.is_open(.Bar) {
+            a.keys_off = true
+            let _ = r.with_window(.Bar) { mut w => for id in 1..HK_COUNT + 1 { let _ = w.unregister_hotkey(id) } }
+        }
+        if a.rekey && r.is_open(.Bar) {
+            a.rekey = false
+            let keys = a.settings.hotkeys.clone()
+            let msg = ""
+            let _ = r.with_window(.Bar) { mut w => msg = register_hotkeys(mut w, keys) }
+            if msg.len() > 0 { a.status = msg }
+        }
+        // Pictures go to the Home window once they're ready.
+        if a.home && a.wanted.len() > 0 && r.is_open(.Home) {
+            let got = a.shots.clone()
+            let still: Vec<u64> = []
+            let want = a.wanted.clone()
+            let _ = r.with_window(.Home) { mut w =>
+                for i in want {
+                    if Rec.shot(i.to_u32(), mut pix, mut dims) == 0 {
+                        still.push(i)
+                        continue
+                    }
+                    if dims[0] > 0 && i < got.len() {
+                        let n = dims[0].to_u64() * dims[1].to_u64() * 4
+                        let id = w.replace_image(got[i].img, pix.slice(0, n), dims[0].to_u64(), dims[1].to_u64())
+                        got[i] = Shot { img: id, w: dims[0], h: dims[1] }
+                    }
+                }
+            }
+            a.shots = got
+            a.wanted = still
+        }
+        if thumbs_left(a) && r.is_open(.Home) {
+            // ponytail: one thumbnail per pass, read on the UI thread (about 20-60 ms each);
+            // move to a background queue if long libraries stutter.
+            for i in 0..a.files.len() {
+                if a.files[i].tried { continue }
+                let f = a.files[i].clone()
+                f.tried = true
+                if Rec.thumb(std.bytes.of_str(f.path), 520, mut pix, mut info) == 1 {
+                    let tw = info[0].to_u64()
+                    let th = info[1].to_u64()
+                    let id = f.thumb
+                    let _ = r.with_window(.Home) { mut w => id = w.replace_image(id, pix.slice(0, tw * th * 4), tw, th) }
+                    f.thumb = id
+                    f.tw = tw.to_u32()
+                    f.th = th.to_u32()
+                }
+                f.secs = info[2]
+                a.files[i] = f
+                break
+            }
+        }
+    }
+    0
+}
+
+test "clock shows minutes and padded seconds" {
+    assert clock(0.0) == "0:00"
+    assert clock(65.4) == "1:05"
+    assert clock(600.0) == "10:00"
+}
+
+test "sizes read in megabytes" {
+    assert size_label(1234567) == "1.2 MB"
+    assert size_label(45600000) == "45 MB"
+}
+
+test "long titles are clipped without splitting a character" {
+    assert clip("Safari", 10) == "Safari"
+    assert clip("abcdefghijkl", 4) == "abcd…"
+    assert clip("ab—cd", 3) == "ab…"
+}
+
+test "a dragged box is the same whichever corner it starts from" {
+    assert rect_between(10.0, 20.0, 4.0, 2.0) == Rect { x: 4.0, y: 2.0, w: 6.0, h: 18.0 }
+}
+
+test "a zoom is half the screen around the cursor, kept on screen" {
+    let tl = Timeline {
+        width: 2000.0, height: 1000.0, scale: 2.0, duration: 1.0,
+        cursor: [Cursor { t: 0.0, x: 1990.0, y: 10.0, down: false }],
+    }
+    assert zoom_around(tl) == Rect { x: 1000.0, y: 0.0, w: 1000.0, h: 500.0 }
+}
+
+test "overlay points and recording pixels convert both ways around a window's offset" {
+    let a = App { area: [0.0, 0.0, 1470.0, 956.0, 100.0, 50.0] }
+    a.s.tl.scale = 2.0
+    let r = Rect { x: 110.0, y: 60.0, w: 20.0, h: 10.0 }
+    assert to_pixels(a, r) == Rect { x: 20.0, y: 20.0, w: 40.0, h: 20.0 }
+    assert to_points(a, to_pixels(a, r)) == r
+}

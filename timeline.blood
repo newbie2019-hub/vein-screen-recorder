@@ -1,0 +1,172 @@
+namespace vein
+
+/// Seconds a zoom takes to ease in, and again to ease out.
+pub const ZOOM_EASE: f64 = 0.35
+
+/// Seconds of cursor movement a zoom averages over, so it glides after the mouse instead of
+/// shaking with it.
+pub const FOLLOW: f64 = 0.3
+
+/// Zooms never go past 4x.
+priv const MAX_ZOOM: f64 = 4.0
+
+/// One cursor sample, in source pixels, `t` seconds after recording started.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Cursor { t: f64, x: f64, y: f64, down: bool }
+
+/// A rectangle in source pixels (or output pixels, once mapped).
+@derive(std.Json, Copy, Eq, Show)
+pub struct Rect { x: f64, y: f64, w: f64, h: f64 }
+
+/// A rectangle that applies from `start` to `end` seconds: a blur box, or a zoom (its size;
+/// it's centred on the mouse, or on the rectangle when there are no cursor samples).
+@derive(std.Json, Copy, Eq, Show)
+pub struct Span { start: f64, end: f64, at: Rect }
+
+/// Everything recorded besides the pixels, saved as `events.json` next to `screen.mp4`.
+/// Blurs and zooms can be edited there before an export.
+@derive(std.Json, Eq, Show)
+pub struct Timeline {
+    width: f64
+    height: f64
+    /// Source pixels per screen point (2 on Retina); the drawn cursor is sized from it.
+    scale: f64
+    duration: f64
+    cursor: Vec<Cursor> = []
+    blurs: Vec<Span> = []
+    zooms: Vec<Span> = []
+    /// Drawings: an edit ends one version and starts the next, so the video shows each change.
+    marks: Vec<Mark> = []
+    /// Keys pressed, for the keystroke visualizer (keys.blood).
+    keys: Vec<KeyPress> = []
+    /// The camera: when camera.mp4 starts, and where its bubble was (camera.blood).
+    camera: CameraTrack = CameraTrack {}
+}
+
+pub fn Span.active(s: Span, t: f64) -> bool {
+    t >= s.start && t <= s.end
+}
+
+/// Smoothstep: flat at 0 and at 1.
+fn ease(k: f64) -> f64 {
+    let c = std.f64.clamp(k, 0.0, 1.0)
+    c * c * (3.0 - 2.0 * c)
+}
+
+fn lerp(a: f64, b: f64, k: f64) -> f64 {
+    a + (b - a) * k
+}
+
+/// Grows `r` to the frame's aspect ratio around its center (no more than `MAX_ZOOM`), then
+/// moves it inside the frame.
+pub fn fit_aspect(r: Rect, fw: f64, fh: f64) -> Rect {
+    let w = std.f64.min(fw, std.f64.max(std.f64.max(r.w, r.h * fw / fh), fw / MAX_ZOOM))
+    let h = w * fh / fw
+    let x = std.f64.clamp(r.x + r.w / 2.0 - w / 2.0, 0.0, fw - w)
+    let y = std.f64.clamp(r.y + r.h / 2.0 - h / 2.0, 0.0, fh - h)
+    Rect { x, y, w, h }
+}
+
+/// Index of the last sample at or before `t`.
+pub fn last_at(samples: [Cursor], t: f64) -> Option<u64> {
+    if samples.len() == 0 || samples[0].t > t { return .None }
+    let lo: u64 = 0
+    let hi = samples.len() - 1
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if samples[mid].t <= t { lo = mid } else { hi = mid - 1 }
+    }
+    .Some(lo)
+}
+
+/// The mouse at `t`, averaged over the last `FOLLOW` seconds.
+// ponytail: a plain average; add a dead zone if zooms feel restless on small mouse moves.
+pub fn smoothed(samples: [Cursor], t: f64) -> Option<Cursor> {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let n: f64 = 0.0
+    for k in 0..4u64 {
+        if last_at(samples, t - FOLLOW * k.to_f64() / 3.0) is .Some(i) {
+            x += samples[i].x
+            y += samples[i].y
+            n += 1.0
+        }
+    }
+    if n == 0.0 { return .None }
+    .Some(Cursor { t, x: x / n, y: y / n, down: false })
+}
+
+/// Where zoom `z` looks at `t`: its size, centred on the mouse, kept inside the frame.
+pub fn zoom_target(tl: Timeline, z: Span, t: f64) -> Rect {
+    let c = smoothed(tl.cursor, t) ?? Cursor { t, x: z.at.x + z.at.w / 2.0, y: z.at.y + z.at.h / 2.0, down: false }
+    fit_aspect(Rect { x: c.x - z.at.w / 2.0, y: c.y - z.at.h / 2.0, w: z.at.w, h: z.at.h }, tl.width, tl.height)
+}
+
+/// The source rectangle shown at `t`: the whole frame, or a zoom eased in and out.
+/// Both ends of the blend are inside the frame with its aspect ratio, so every step is too.
+pub fn crop_at(tl: Timeline, t: f64) -> Rect {
+    for z in tl.zooms {
+        if !z.active(t) { continue }
+        let k = ease(std.f64.min(t - z.start, z.end - t) / ZOOM_EASE)
+        let to = zoom_target(tl, z, t)
+        return Rect { x: lerp(0.0, to.x, k), y: lerp(0.0, to.y, k), w: lerp(tl.width, to.w, k), h: lerp(tl.height, to.h, k) }
+    }
+    Rect { x: 0.0, y: 0.0, w: tl.width, h: tl.height }
+}
+
+/// Index of the last sample at or before `t`, searching forward from `from` (export walks
+/// time forward, so the whole export scans the samples once).
+pub fn cursor_index(samples: [Cursor], from: u64, t: f64) -> u64 {
+    let i = from
+    while i + 1 < samples.len() && samples[i + 1].t <= t { i += 1 }
+    i
+}
+
+test "a zoom target grows to the frame's shape and stays inside it" {
+    let r = fit_aspect(Rect { x: 1800.0, y: 50.0, w: 100.0, h: 100.0 }, 1920.0, 1080.0)
+    assert r.w == 480.0 && r.h == 270.0
+    assert r.x == 1440.0 && r.y == 0.0
+}
+
+test "a zoom eases in from the whole frame and back out" {
+    let tl = Timeline {
+        width: 1920.0, height: 1080.0, scale: 2.0, duration: 10.0,
+        zooms: [Span { start: 2.0, end: 5.0, at: Rect { x: 480.0, y: 270.0, w: 960.0, h: 540.0 } }],
+    }
+    assert crop_at(tl, 1.0).w == 1920.0
+    assert crop_at(tl, 2.0).w == 1920.0
+    assert crop_at(tl, 3.5) == Rect { x: 480.0, y: 270.0, w: 960.0, h: 540.0 }
+    let mid = crop_at(tl, 2.0 + ZOOM_EASE / 2.0)
+    assert mid.w > 960.0 && mid.w < 1920.0
+    assert crop_at(tl, 5.0).w == 1920.0
+}
+
+test "cursor lookups find the sample on screen" {
+    let s = [
+        Cursor { t: 0.0, x: 0.0, y: 0.0, down: false },
+        Cursor { t: 1.0, x: 5.0, y: 5.0, down: true },
+        Cursor { t: 1.1, x: 6.0, y: 5.0, down: true },
+        Cursor { t: 2.0, x: 6.0, y: 5.0, down: false },
+    ]
+    assert cursor_index(s, 0, 0.5) == 0
+    assert cursor_index(s, 0, 1.2) == 2
+    assert cursor_index(s, 2, 9.0) == 3
+}
+
+test "a zoom follows the mouse, smoothly, and stays in the frame" {
+    let tl = Timeline {
+        width: 2000.0, height: 1000.0, scale: 2.0, duration: 10.0,
+        cursor: [
+            Cursor { t: 0.0, x: 500.0, y: 500.0, down: false },
+            Cursor { t: 5.0, x: 1500.0, y: 500.0, down: false },
+        ],
+        zooms: [Span { start: 1.0, end: 9.0, at: Rect { x: 0.0, y: 0.0, w: 1000.0, h: 500.0 } }],
+    }
+    let z = tl.zooms[0]
+    assert zoom_target(tl, z, 3.0) == Rect { x: 0.0, y: 250.0, w: 1000.0, h: 500.0 }
+    // Just after the move it's part way there; a moment later it's arrived (and clamped).
+    let mid = zoom_target(tl, z, 5.1)
+    assert mid.x > 0.0 && mid.x < 1000.0
+    assert zoom_target(tl, z, 6.0).x == 1000.0
+    assert crop_at(tl, 6.0) == Rect { x: 1000.0, y: 250.0, w: 1000.0, h: 500.0 }
+}

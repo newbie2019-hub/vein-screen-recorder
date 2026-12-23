@@ -1,0 +1,326 @@
+// Vein's look: its colours and the controls its windows are made of (Blood's ui gives the
+// boxes, text, symbols and motion; these give them Vein's style). Icons are SF Symbols on
+// macOS; Windows has no SF Symbols, so `icon` falls back to a similar character there.
+namespace vein
+
+/// The palette: near-black surfaces, soft borders and blood red.
+@derive(Copy)
+pub struct Pal {
+    bg: ui.Color
+    side: ui.Color
+    card: ui.Color
+    raised: ui.Color
+    line: ui.Color
+    text: ui.Color
+    muted: ui.Color
+    faint: ui.Color
+    red: ui.Color
+    deep: ui.Color
+    tint: ui.Color
+    rim: ui.Color
+    hover: ui.Color
+}
+
+pub fn pal() -> Pal {
+    Pal {
+        bg: ui.Color.srgb(17, 17, 19, 1.0)
+        side: ui.Color.srgb(13, 13, 15, 1.0)
+        card: ui.Color.srgb(24, 24, 27, 1.0)
+        raised: ui.Color.srgb(34, 34, 38, 1.0)
+        line: ui.Color.srgb(255, 255, 255, 0.08)
+        text: ui.Color.srgb(244, 244, 245, 1.0)
+        muted: ui.Color.srgb(160, 160, 168, 1.0)
+        faint: ui.Color.srgb(110, 110, 118, 1.0)
+        red: ui.Color.srgb(226, 36, 62, 1.0)
+        deep: ui.Color.srgb(142, 20, 40, 1.0)
+        tint: ui.Color.srgb(226, 36, 62, 0.14)
+        rim: ui.Color.srgb(226, 36, 62, 0.45)
+        hover: ui.Color.srgb(255, 255, 255, 0.05)
+    }
+}
+
+/// On Windows: a character standing in for an SF Symbol.
+fn glyph(name: str) -> str {
+    if name.starts_with("record") { return "◉" }
+    if name.starts_with("stop") { return "■" }
+    if name.starts_with("play") { return "▶" }
+    if name.starts_with("mic.slash") { return "🔇" }
+    if name.starts_with("mic") { return "🎙" }
+    if name.starts_with("speaker.slash") { return "🔇" }
+    if name.starts_with("speaker") { return "🔊" }
+    if name.starts_with("gearshape") { return "⚙" }
+    if name.starts_with("checkmark") { return "✓" }
+    if name.starts_with("chevron.up.chevron.down") { return "⌄" }
+    if name.starts_with("chevron.down") { return "⌄" }
+    if name.starts_with("display") { return "🖥" }
+    if name.starts_with("macwindow") { return "▭" }
+    if name.starts_with("rectangle.dashed") { return "⬚" }
+    if name.starts_with("folder") { return "📁" }
+    if name.starts_with("pencil") { return "✎" }
+    if name.starts_with("eye.slash") { return "◌" }
+    if name.starts_with("video") || name.starts_with("web.camera") { return "📹" }
+    if name.starts_with("keyboard") { return "⌨" }
+    if name.starts_with("trash") { return "🗑" }
+    if name.starts_with("power") { return "⏻" }
+    "•"
+}
+
+/// An SF Symbol `size` points tall in `ink` (a stand-in character on Windows).
+pub fn icon(mut v: ui.View<Msg>, key: str, name: str, size: f32, ink: ui.Color) {
+    if std.os.target() is .Windows {
+        let st = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(size, ui.FACE_REGULAR) })
+        v.text(key, glyph(name), st)
+    } else {
+        v.system_symbol(key, name, size + 6.0, size, 1u8, .Color { color: ink })
+    }
+}
+
+/// Text in `size` points, `face`, `ink`.
+pub fn say(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, ink: ui.Color) {
+    let st = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(size, face) })
+    v.text(key, s, st)
+}
+
+/// A thin divider line across (or, `down`, a 1-point column).
+pub fn rule(mut v: ui.View<Msg>, key: str, down: bool) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.srgb(255, 255, 255, 0.045)) })
+    if down { v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: st }) } else { v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style: st }) }
+}
+
+/// A red pill switch.
+pub fn pill(mut v: ui.View<Msg>, key: str, on: bool, msg: Msg) {
+    let p = pal()
+    let track = v.style(ui.Style {
+        corners: .Capsule, bg: .Some(if on { p.red } else { ui.Color.srgb(58, 58, 64, 1.0) }), pad: ui.Insets.all(2.0), animate: true
+    })
+    let knob = v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.srgb(255, 255, 255, 1.0)), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.35, animate: true })
+    v.row(key, ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: if on { .End } else { .Start }, style: track }) { mut v =>
+        v.on_click(msg)
+        v.rect("knob", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, style: knob })
+    }
+}
+
+/// A pop-up style choice showing `value`; a click moves to the next option.
+pub fn choice(mut v: ui.View<Msg>, key: str, value: str, msg: Msg) {
+    let p = pal()
+    let st = v.style(ui.Style {
+        bg: .Some(p.raised), hover_bg: .Some(ui.Color.srgb(44, 44, 49, 1.0)), border_w: 1.0, border: .Some(p.line), radius: 8.0
+        pad: ui.Insets { left: 12.0, right: 10.0, top: 0.0, bottom: 0.0 }, animate: true
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 10.0, align: .Center, style: st }) { mut v =>
+        v.on_click(msg)
+        say(mut v, "value", value, 13.0, ui.FACE_REGULAR, p.text)
+        icon(mut v, "chev", "chevron.up.chevron.down", 10.0, p.muted)
+    }
+}
+
+/// A small quiet button with an optional icon.
+pub fn ghost(mut v: ui.View<Msg>, key: str, sym: str, label: str, msg: Msg) {
+    let p = pal()
+    let st = v.style(ui.Style {
+        bg: .Some(p.raised), hover_bg: .Some(ui.Color.srgb(44, 44, 49, 1.0)), border_w: 1.0, border: .Some(p.line), radius: 8.0
+        pad: ui.Insets { left: 12.0, right: 12.0, top: 0.0, bottom: 0.0 }
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 7.0, align: .Center, style: st }) { mut v =>
+        v.on_click(msg)
+        if sym.len() > 0 { icon(mut v, "i", sym, 12.0, p.muted) }
+        say(mut v, "l", label, 13.0, ui.FACE_MEDIUM, p.text)
+    }
+}
+
+/// The big red button.
+pub fn primary(mut v: ui.View<Msg>, key: str, sym: str, label: str, w: f32, msg: Msg) {
+    let p = pal()
+    let st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: ui.Color.srgb(214, 34, 60, 1.0), to: ui.Color.srgb(150, 22, 42, 1.0), vertical: true })
+        radius: 12.0, border_w: 1.0, border: .Some(ui.Color.srgb(255, 120, 140, 0.25))
+        shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.45, hover_opacity: .Some(0.9), pressed_opacity: .Some(0.8)
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 50.0 }, gap: 10.0, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(msg)
+        icon(mut v, "i", sym, 18.0, p.text)
+        say(mut v, "l", label, 16.0, ui.FACE_SEMIBOLD, p.text)
+    }
+}
+
+/// A rounded square holding a red symbol (page and section headers).
+pub fn tile(mut v: ui.View<Msg>, key: str, sym: str, size: f32) {
+    let p = pal()
+    let st = v.style(ui.Style { bg: .Some(p.tint), border_w: 1.0, border: .Some(p.rim), radius: size * 0.28 })
+    v.col(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style: st }) { mut v =>
+        icon(mut v, "i", sym, size * 0.45, p.red)
+    }
+}
+
+/// A page's header: its tile, title and one line about it.
+pub fn page_title(mut v: ui.View<Msg>, sym: str, title: str, sub: str) {
+    let p = pal()
+    v.row("title", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+        tile(mut v, "tile", sym, 48.0)
+        v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+            say(mut v, "t", title, 24.0, ui.FACE_SEMIBOLD, p.text)
+            say(mut v, "s", sub, 13.5, ui.FACE_REGULAR, p.muted)
+        }
+    }
+}
+
+/// A card's style.
+pub fn card_style(mut v: ui.View<Msg>, selected: bool) -> ui.StyleId {
+    let p = pal()
+    v.style(ui.Style {
+        bg: .Some(if selected { ui.Color.srgb(226, 36, 62, 0.08) } else { p.card })
+        hover_bg: .Some(if selected { ui.Color.srgb(226, 36, 62, 0.11) } else { ui.Color.srgb(29, 29, 33, 1.0) })
+        border_w: if selected { 1.5 } else { 1.0 }, border: .Some(if selected { p.red } else { p.line })
+        hover_border: .Some(if selected { p.red } else { ui.Color.srgb(255, 255, 255, 0.16) })
+        radius: 12.0, animate: true
+    })
+}
+
+/// A settings section: a card with a header (tile, title, one line) and rows from `body`.
+pub fn section(mut v: ui.View<Msg>, key: str, sym: str, title: str, sub: str, body: |mut ui.View<Msg>| -> ()) {
+    let p = pal()
+    let st = v.style(ui.Style { bg: .Some(p.card), border_w: 1.0, border: .Some(p.line), radius: 14.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 16.0, bottom: 6.0 } })
+    v.col(key, ui.Box { gap: 0.0, style: st }) { mut v =>
+        v.row("head", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: 12.0 } }) { mut v =>
+            tile(mut v, "tile", sym, 34.0)
+            v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                say(mut v, "t", title, 15.0, ui.FACE_SEMIBOLD, p.text)
+                say(mut v, "s", sub, 12.0, ui.FACE_REGULAR, p.muted)
+            }
+        }
+        body(mut v)
+    }
+}
+
+/// A row's label column: a title and, under it, a quieter line.
+fn row_words(mut v: ui.View<Msg>, title: str, sub: str) {
+    let p = pal()
+    v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+        say(mut v, "t", title, 13.5, ui.FACE_MEDIUM, p.text)
+        if sub.len() > 0 { say(mut v, "s", sub, 11.5, ui.FACE_REGULAR, p.muted) }
+    }
+}
+
+priv const ROW_PAD: ui.Insets = ui.Insets { left: 0.0, right: 0.0, top: 11.0, bottom: 11.0 }
+
+/// A settings row with a switch.
+pub fn row_switch(mut v: ui.View<Msg>, key: str, title: str, sub: str, on: bool, msg: Msg) {
+    v.col(key, ui.Box { gap: 0.0 }) { mut v =>
+        rule(mut v, "rule", false)
+        v.row("row", ui.Box { gap: 16.0, align: .Center, pad: ROW_PAD }) { mut v =>
+            row_words(mut v, title, sub)
+            pill(mut v, "pill", on, msg)
+        }
+    }
+}
+
+/// A settings row with a choice that steps through its options.
+pub fn row_choice(mut v: ui.View<Msg>, key: str, title: str, sub: str, value: str, msg: Msg) {
+    v.col(key, ui.Box { gap: 0.0 }) { mut v =>
+        rule(mut v, "rule", false)
+        v.row("row", ui.Box { gap: 16.0, align: .Center, pad: ROW_PAD }) { mut v =>
+            row_words(mut v, title, sub)
+            choice(mut v, "choice", value, msg)
+        }
+    }
+}
+
+/// A settings row with a button.
+pub fn row_button(mut v: ui.View<Msg>, key: str, title: str, sub: str, label: str, msg: Msg) {
+    v.col(key, ui.Box { gap: 0.0 }) { mut v =>
+        rule(mut v, "rule", false)
+        v.row("row", ui.Box { gap: 16.0, align: .Center, pad: ROW_PAD }) { mut v =>
+            row_words(mut v, title, sub)
+            ghost(mut v, "button", "", label, msg)
+        }
+    }
+}
+
+/// A settings row showing a value (`keycap`: drawn as a key, for shortcuts).
+/// A shortcut row: its keycap is a button; while `wait`ing for keys it glows red.
+pub fn row_key(mut v: ui.View<Msg>, key: str, title: str, value: str, wait: bool, move msg: Msg) {
+    let p = pal()
+    v.col(key, ui.Box { gap: 0.0 }) { mut v =>
+        rule(mut v, "rule", false)
+        v.row("row", ui.Box { gap: 16.0, align: .Center, pad: ROW_PAD }) { mut v =>
+            row_words(mut v, title, "")
+            let st = v.style(ui.Style {
+                bg: .Some(if wait { p.tint } else { p.raised }), border_w: 1.0
+                border: .Some(if wait { p.red } else { ui.Color.srgb(255, 255, 255, 0.12) })
+                hover_border: .Some(if wait { p.red } else { ui.Color.srgb(255, 255, 255, 0.3) })
+                radius: 6.0, pad: ui.Insets { left: 10.0, right: 10.0, top: 4.0, bottom: 4.0 }, animate: true
+            })
+            v.row("cap", ui.Box { w: .Hug, style: st }) { mut v =>
+                v.on_click(move msg)
+                say(mut v, "k", value, 13.0, ui.FACE_MEDIUM, if wait { p.red } else { p.text })
+            }
+        }
+    }
+}
+
+pub fn row_value(mut v: ui.View<Msg>, key: str, title: str, value: str, keycap: bool) {
+    let p = pal()
+    v.col(key, ui.Box { gap: 0.0 }) { mut v =>
+        rule(mut v, "rule", false)
+        v.row("row", ui.Box { gap: 16.0, align: .Center, pad: ROW_PAD }) { mut v =>
+            row_words(mut v, title, "")
+            if keycap {
+                let st = v.style(ui.Style { bg: .Some(p.raised), border_w: 1.0, border: .Some(ui.Color.srgb(255, 255, 255, 0.12)), radius: 6.0, pad: ui.Insets { left: 9.0, right: 9.0, top: 4.0, bottom: 4.0 } })
+                v.row("cap", ui.Box { w: .Hug, style: st }) { mut v => say(mut v, "k", value, 13.0, ui.FACE_MEDIUM, p.text) }
+            } else {
+                say(mut v, "v", value, 13.0, ui.FACE_REGULAR, p.muted)
+            }
+        }
+    }
+}
+
+/// A settings row with a segmented control: `labels`, the selected one `at`, `msg(i)` for each.
+pub fn row_segments(mut v: ui.View<Msg>, key: str, title: str, sub: str, labels: Vec<str>, at: u64, msg: |u64| -> Msg) {
+    let p = pal()
+    v.col(key, ui.Box { gap: 0.0 }) { mut v =>
+        rule(mut v, "rule", false)
+        v.row("row", ui.Box { gap: 16.0, align: .Center, pad: ROW_PAD }) { mut v =>
+            row_words(mut v, title, sub)
+            let track = v.style(ui.Style { bg: .Some(p.raised), border_w: 1.0, border: .Some(p.line), radius: 8.0, pad: ui.Insets.all(2.0) })
+            v.row("seg", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 2.0, style: track }) { mut v =>
+                for i in 0..labels.len() {
+                    let on = i == at
+                    let st = v.style(ui.Style {
+                        bg: .Some(if on { p.red } else { ui.Color.clear() }), hover_bg: .Some(if on { p.red } else { p.hover })
+                        radius: 6.0, pad: ui.Insets { left: 12.0, right: 12.0, top: 0.0, bottom: 0.0 }, animate: true
+                    })
+                    v.row("s$i", ui.Box { w: .Hug, h: .Fill, align: .Center, style: st }) { mut v =>
+                        v.on_click(msg(i))
+                        say(mut v, "l", labels[i], 12.5, ui.FACE_MEDIUM, if on { p.text } else { p.muted })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A round toolbar button: `active` tints it red.
+pub fn tool(mut v: ui.View<Msg>, key: str, sym: str, active: bool, msg: Msg) {
+    let p = pal()
+    let st = v.style(ui.Style {
+        bg: .Some(if active { p.tint } else { ui.Color.clear() }), hover_bg: .Some(if active { p.tint } else { ui.Color.srgb(255, 255, 255, 0.09) })
+        radius: 11.0, animate: true
+    })
+    v.col(key, ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 38.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(msg)
+        icon(mut v, "i", sym, 16.0, if active { p.red } else { p.text })
+    }
+}
+
+/// Fits `w` x `h` inside `bw` x `bh`, keeping its shape.
+pub fn fit(w: f64, h: f64, bw: f64, bh: f64) -> (f32, f32) {
+    if w <= 0.0 || h <= 0.0 { return (bw.to_f32(), bh.to_f32()) }
+    let k = std.num.min(bw / w, bh / h)
+    ((w * k).to_f32(), (h * k).to_f32())
+}
+
+test "a picture fits its box without changing shape" {
+    assert fit(1920.0, 1080.0, 480.0, 400.0) == (480.0, 270.0)
+    assert fit(1000.0, 2000.0, 300.0, 300.0) == (150.0, 300.0)
+    assert fit(0.0, 0.0, 10.0, 20.0) == (10.0, 20.0)
+}

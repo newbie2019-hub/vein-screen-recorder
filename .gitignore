@@ -1,0 +1,13 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/vein
+third_party/
+dist/
+.b2-link-*/
+.DS_Store

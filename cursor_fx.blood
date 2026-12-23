@@ -1,0 +1,687 @@
+// The cursor and click effects drawn at export. The recording has no cursor in it, so every
+// output frame draws one from the timeline's samples. Everything here is worked out from the
+// samples and the frame's time alone, so a frame never depends on the one before it and the
+// animation is the same at any frame rate.
+namespace vein
+
+/// What a click looks like: nothing, an expanding ring, a soft disc that swells, a ring that
+/// stays round the cursor while the button is held and pops when it's let go, or everything
+/// dimmed but a circle round the cursor while it's held.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Click { None, Ripple, Pulse, Halo, Spotlight }
+
+/// How the cursor and clicks are drawn, in settings.json under "look" / "cursor".
+@derive(std.Json, Eq, Show)
+pub struct CursorLook {
+    /// Draw the cursor. Clicks still animate without it: set `click` to "None" to hide both.
+    show: bool = true
+    /// 1 is the cursor's size on screen.
+    size: f64 = 1.0
+    /// The arrow's colours, as "#RRGGBB".
+    fill: str = "#FFFFFF"
+    outline: str = "#000000"
+    /// How much the drawn cursor glides instead of following every wobble of the mouse:
+    /// 0 is the path as recorded, 1 averages a tenth of a second either side.
+    smooth: f64 = 0.5
+    /// Fade the cursor out after this many seconds without the mouse moving (0: never).
+    hide_idle: f64 = 0.0
+    /// "None", "Ripple", "Pulse", "Halo" or "Spotlight".
+    click: Click = .Ripple
+    /// The cursor dips while the button is down and springs back when it comes up.
+    press: bool = true
+    /// The click animation's colour ("#RRGGBB"; the spotlight dims toward black instead), how
+    /// strong it is (0 to 1), its size (1 = normal, and it grows with the cursor's `size`) and
+    /// how many seconds it lasts.
+    click_colour: str = "#007AFF"
+    click_alpha: f64 = 0.6
+    click_size: f64 = 1.0
+    click_secs: f64 = 0.45
+}
+
+/// The furthest the drawn cursor averages either side of now, at `smooth` 1. The average is
+/// centred, so the cursor doesn't trail the mouse: it only rounds off what happens within this.
+priv const GLIDE: f64 = 0.1
+/// Steps each side of now the glide averages over.
+priv const TAPS: f64 = 8.0
+/// Samples are taken at 120 Hz, but only when something changed: two further apart than this
+/// have a rest between them, not a slow move.
+priv const REST: f64 = 0.02
+
+/// Seconds the cursor takes to fade out once idle, and to fade back in before it next moves.
+priv const IDLE_OUT: f64 = 0.4
+priv const IDLE_IN: f64 = 0.2
+
+/// The press animation: how far the cursor shrinks, and the seconds down and back up.
+priv const DIP: f64 = 0.15
+priv const DIP_IN: f64 = 0.12
+priv const DIP_OUT: f64 = 0.4
+
+/// Seconds a halo or spotlight takes to arrive on a press.
+priv const HOLD_IN: f64 = 0.25
+
+pub fn Click.label(c: Click) -> str {
+    match c {
+        .None => "None"
+        .Ripple => "Ripple"
+        .Pulse => "Pulse"
+        .Halo => "Halo"
+        .Spotlight => "Spotlight"
+    }
+}
+
+/// The animation after this one, for a button that cycles through them.
+pub fn Click.next(c: Click) -> Click {
+    match c {
+        .None => .Ripple
+        .Ripple => .Pulse
+        .Pulse => .Halo
+        .Halo => .Spotlight
+        .Spotlight => .None
+    }
+}
+
+/// "#RRGGBB" as 0xRRGGBB, or `or` when it isn't one.
+pub fn hex_rgb(s: str, or: u32) -> u32 {
+    if s.len() != 7 || !s.starts_with("#") { return or }
+    let v = std.num.parse_i64_radix(s[1..7], 16) ?? return or
+    if v < 0 { or } else { v.to_u32() }
+}
+
+/// Ease-out cubic, 0 to 1 as `k` goes 0 to 1: quick off the mark, then settling.
+pub fn ease_out(k: f64) -> f64 {
+    let r = 1.0 - std.f64.clamp(k, 0.0, 1.0)
+    1.0 - r * r * r
+}
+
+/// A spring from 0 to 1 as `k` goes 0 to 1: it arrives a fifth of the way in, overshoots by
+/// about a quarter, dips back a touch and settles exactly on 1.
+pub fn spring(k: f64) -> f64 {
+    let c = std.f64.clamp(k, 0.0, 1.0)
+    1.0 - std.f64.exp(-2.2 * c) * std.f64.cos(7.5 * c) * (1.0 - c)
+}
+
+/// How strong a one-off effect is as `k` goes 0 to 1: in over the first fifth, then smoothly
+/// out, flat at both ends so neither its first frame nor its last pops.
+fn puff(k: f64) -> f64 {
+    ease(k * 5.0) * (1.0 - ease(k))
+}
+
+/// The recorded mouse position at `t`. Between two samples a tick apart the mouse was moving
+/// (a point on the line between them); across a longer gap it was resting on the first.
+pub fn path_at(samples: [Cursor], t: f64) -> Point {
+    let i = last_at(samples, t) ?? 0
+    let a = samples[i]
+    if t <= a.t || i + 1 == samples.len() || samples[i + 1].t - a.t > REST { return Point { x: a.x, y: a.y } }
+    let b = samples[i + 1]
+    let k = (t - a.t) / (b.t - a.t)
+    Point { x: lerp(a.x, b.x, k), y: lerp(a.y, b.y, k) }
+}
+
+/// Where the cursor is drawn at `t` (`i` is the last sample at or before it): the recorded
+/// path averaged over a window centred on `t`, which takes out the hand's jitter without
+/// trailing behind. The window closes up at a press or release, so a click lands exactly
+/// where it was made.
+pub fn glide(samples: [Cursor], i: u64, t: f64, smooth: f64) -> Point {
+    let w = GLIDE * std.f64.clamp(smooth, 0.0, 1.0)
+    if w <= 0.0 { return Point { x: samples[i].x, y: samples[i].y } }
+    let j = i + 1
+    while j > 0 && t - samples[j - 1].t < w {
+        j -= 1
+        if samples[j].down != (j > 0 && samples[j - 1].down) {
+            w = std.f64.max(t - samples[j].t, 0.0)
+            break
+        }
+    }
+    let n = i + 1
+    while n < samples.len() && samples[n].t - t < w {
+        if samples[n].down != samples[n - 1].down {
+            w = std.f64.max(samples[n].t - t, 0.0)
+            break
+        }
+        n += 1
+    }
+    if w < 0.001 { return path_at(samples, t) }
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let total: f64 = 0.0
+    let o = 1.0 - TAPS
+    while o < TAPS {
+        let weight = 1.0 - std.f64.abs(o) / TAPS
+        let p = path_at(samples, t + w * o / TAPS)
+        x += p.x * weight
+        y += p.y * weight
+        total += weight
+        o += 1.0
+    }
+    Point { x: x / total, y: y / total }
+}
+
+/// How visible the cursor is at `t`, 0 to 1: it fades out once the mouse has rested for
+/// `after` seconds (never while the button is held, and never if `after` is 0) and is back
+/// just before the mouse next moves. A sample is only taken when the mouse does something,
+/// so the rest runs from sample `i` to the one after it.
+pub fn idle_alpha(samples: [Cursor], i: u64, t: f64, after: f64) -> f64 {
+    let s = samples[i]
+    if after <= 0.0 || s.down { return 1.0 }
+    let out = 1.0 - ease((t - s.t - after) / IDLE_OUT)
+    let back = if i + 1 < samples.len() { 1.0 - ease((samples[i + 1].t - t) / IDLE_IN) } else { 0.0 }
+    std.f64.max(out, back)
+}
+
+/// One press of the mouse button: when and where it went down, and came up. `t0` is `-OPEN`
+/// for a press from longer ago than anything looks at, and `t1` is `OPEN` while it's held.
+@derive(Copy, Eq, Show)
+pub struct Press { t0: f64, x0: f64 = 0.0, y0: f64 = 0.0, t1: f64 = OPEN, x1: f64 = 0.0, y1: f64 = 0.0 }
+
+/// The presses held at `t` or let go in the `window` seconds before it, oldest first (`i` is
+/// the last sample at or before `t`).
+pub fn presses(samples: [Cursor], i: u64, t: f64, window: f64) -> Vec<Press> {
+    let j = i
+    while j > 0 && t - samples[j - 1].t <= window { j -= 1 }
+    let out: Vec<Press> = []
+    let held = j > 0 && samples[j - 1].down
+    if held { out.push(Press { t0: -OPEN }) }
+    for n in j..(i + 1) {
+        let s = samples[n]
+        if s.t > t { break }
+        if s.down && !held { out.push(Press { t0: s.t, x0: s.x, y0: s.y }) }
+        if !s.down && held {
+            let last = out.len() - 1
+            out[last].t1 = s.t
+            out[last].x1 = s.x
+            out[last].y1 = s.y
+        }
+        held = s.down
+    }
+    out
+}
+
+/// How far in a press is at `t`: up to 1 over `rise` seconds while held, then back to 0 over
+/// `fall` seconds from wherever it got to, so a quick click is a small version of a long one.
+/// With `bounce` it goes in fast and comes back on a spring that overshoots (below 0) before
+/// it settles; without, it eases gently both ways.
+pub fn Press.level(p: Press, t: f64, rise: f64, fall: f64, bounce: bool) -> f64 {
+    let k = (std.f64.min(t, p.t1) - p.t0) / rise
+    let top = if bounce { ease_out(k) } else { ease(k) }
+    if t <= p.t1 { return top }
+    let back = (t - p.t1) / fall
+    top * (1.0 - (if bounce { spring(back) } else { ease(back) }))
+}
+
+/// Every press's level added up (at most 1): a second click while the first is still
+/// settling carries on from where that had got to instead of starting again.
+pub fn level(ps: [Press], t: f64, rise: f64, fall: f64, bounce: bool) -> f64 {
+    let sum: f64 = 0.0
+    for p in ps { sum += p.level(t, rise, fall, bounce) }
+    std.f64.min(sum, 1.0)
+}
+
+/// How much of a pixel a band `2 * half` wide covers when its middle is `off` from the pixel's
+/// centre, 0 to 1: exact for a straight edge, so thin rings and fractional sizes stay smooth.
+fn band(off: f64, half: f64) -> f64 {
+    std.f64.max(std.f64.min(0.5, off + half) - std.f64.max(-0.5, off - half), 0.0)
+}
+
+/// Blends a ring on one `w`-wide plane toward `to` by `a`: radius `r`, thickness `2 * half`,
+/// centred on (x, y), all in the plane's pixels.
+fn ring_on(mut p: Vec<u8>, w: u64, x: f64, y: f64, r: f64, half: f64, to: u8, a: f64) {
+    if w == 0 { return }
+    let reach = r + half + 1.0
+    for py in px(y - reach, p.len() / w)..px(y + reach + 1.0, p.len() / w) {
+        for qx in px(x - reach, w)..px(x + reach + 1.0, w) {
+            let dx = qx.to_f64() + 0.5 - x
+            let dy = py.to_f64() + 0.5 - y
+            let cover = band(std.f64.sqrt(dx * dx + dy * dy) - r, half)
+            if cover > 0.0 { p[py * w + qx] = mix(p[py * w + qx], to, cover * a) }
+        }
+    }
+}
+
+/// Blends a ring toward `c` by `a`: radius `r` and thickness `2 * half` in pixels (fractions
+/// count), centred on (x, y). The colour planes are half the size, so the ring is too.
+pub fn Frame.ring(mut f: Frame, x: f64, y: f64, r: f64, half: f64, c: Yuv, a: f64) {
+    if a <= 0.0 || half <= 0.0 { return }
+    ring_on(mut f.y, f.w, x, y, r, half, c.y, a)
+    ring_on(mut f.u, f.w / 2, x / 2.0, y / 2.0, r / 2.0, half / 2.0, c.u, a)
+    ring_on(mut f.v, f.w / 2, x / 2.0, y / 2.0, r / 2.0, half / 2.0, c.v, a)
+}
+
+/// Blends a soft disc on one `w`-wide plane toward `to`: by `a` out to `r - soft` pixels from
+/// (x, y), easing to nothing at `r`.
+fn disc_on(mut p: Vec<u8>, w: u64, x: f64, y: f64, r: f64, soft: f64, to: u8, a: f64) {
+    if w == 0 { return }
+    for py in px(y - r, p.len() / w)..px(y + r + 1.0, p.len() / w) {
+        for qx in px(x - r, w)..px(x + r + 1.0, w) {
+            let dx = qx.to_f64() + 0.5 - x
+            let dy = py.to_f64() + 0.5 - y
+            let cover = ease((r - std.f64.sqrt(dx * dx + dy * dy)) / soft)
+            if cover > 0.0 { p[py * w + qx] = mix(p[py * w + qx], to, cover * a) }
+        }
+    }
+}
+
+/// Blends a soft disc toward `c`: by `a` out to `r - soft` pixels from (x, y), easing to
+/// nothing at `r`.
+pub fn Frame.disc(mut f: Frame, x: f64, y: f64, r: f64, soft: f64, c: Yuv, a: f64) {
+    if a <= 0.0 || r <= 0.0 { return }
+    let edge = std.f64.max(soft, 2.0)
+    disc_on(mut f.y, f.w, x, y, r, edge, c.y, a)
+    disc_on(mut f.u, f.w / 2, x / 2.0, y / 2.0, r / 2.0, edge / 2.0, c.u, a)
+    disc_on(mut f.v, f.w / 2, x / 2.0, y / 2.0, r / 2.0, edge / 2.0, c.v, a)
+}
+
+/// Blends a `w`-wide plane toward `to` by `a`, except round (x, y): untouched within `r`
+/// pixels, easing to the full amount at `r + soft`.
+fn shade(mut p: Vec<u8>, w: u64, x: f64, y: f64, r: f64, soft: f64, a: f64, to: u8) {
+    if w == 0 { return }
+    // Nearly every pixel is outside the circle and gets the same blend: look it up.
+    let dark = Vec.zeroed_u8(256)
+    for value in 0..256u64 { dark[value] = mix(value.to_u8(), to, a) }
+    let near = r * r
+    let far = (r + soft) * (r + soft)
+    for py in 0..(p.len() / w) {
+        let dy = py.to_f64() + 0.5 - y
+        for qx in 0..w {
+            let dx = qx.to_f64() + 0.5 - x
+            let d2 = dx * dx + dy * dy
+            let at = py * w + qx
+            if d2 >= far { p[at] = dark[p[at].to_u64()] } else if d2 > near { p[at] = mix(p[at], to, a * ease((std.f64.sqrt(d2) - r) / soft)) }
+        }
+    }
+}
+
+/// Dims the whole frame toward black by `a`, leaving a circle round (x, y) lit: clear within
+/// `r` pixels, easing to the full dim at `r + soft`.
+pub fn Frame.spotlight(mut f: Frame, x: f64, y: f64, r: f64, soft: f64, a: f64) {
+    if a <= 0.0 { return }
+    let edge = std.f64.max(soft, 2.0)
+    shade(mut f.y, f.w, x, y, r, edge, a, 16)
+    shade(mut f.u, f.w / 2, x / 2.0, y / 2.0, r / 2.0, edge / 2.0, a, 128)
+    shade(mut f.v, f.w / 2, x / 2.0, y / 2.0, r / 2.0, edge / 2.0, a, 128)
+}
+
+/// Draws the cursor and its click animation at `t` as `look` says. `samples` is the recorded
+/// mouse and `i` its last sample at or before `t`; a source pixel (sx, sy) is drawn at
+/// ((sx - ox) * k, (sy - oy) * k); `unit` is output pixels per screen point at cursor size 1.
+pub fn Frame.pointer(mut f: Frame, look: CursorLook, samples: [Cursor], i: u64, t: f64, poly: [Point], ox: f64, oy: f64, k: f64, unit: f64) {
+    if samples.len() == 0 { return }
+    let at = glide(samples, i, t, look.smooth)
+    let x = (at.x - ox) * k
+    let y = (at.y - oy) * k
+    let size = unit * look.size
+    let u = size * look.click_size
+    let secs = std.f64.max(look.click_secs, 0.01)
+    let ps = presses(samples, i, t, std.f64.max(secs, DIP_OUT))
+    let ink = rgb_to_yuv(hex_rgb(look.click_colour, 0x007AFF))
+    let a = std.f64.clamp(look.click_alpha, 0.0, 1.0)
+    match look.click {
+        .None => {}
+        // A ring that grows from where the button went down, thinning and fading as it goes.
+        .Ripple => {
+            for p in ps {
+                let q = (t - p.t0) / secs
+                if q < 1.0 { f.ring((p.x0 - ox) * k, (p.y0 - oy) * k, u * (2.0 + 16.0 * ease_out(q)), u * (1.2 - 0.7 * q), ink, a * puff(q)) }
+            }
+        }
+        // A soft disc that swells from where the button went down, and fades.
+        .Pulse => {
+            for p in ps {
+                let q = (t - p.t0) / secs
+                let r = u * (4.0 + 14.0 * ease_out(q))
+                if q < 1.0 { f.disc((p.x0 - ox) * k, (p.y0 - oy) * k, r, r * 0.5, ink, a * puff(q)) }
+            }
+        }
+        // A ring that springs out round the cursor on a press and follows it while the button
+        // is held; on release it's left behind, growing and fading.
+        .Halo => {
+            for p in ps {
+                let held = std.f64.min(t, p.t1) - p.t0
+                let pop = std.f64.max(t - p.t1, 0.0) / secs
+                if pop >= 1.0 { continue }
+                let r = u * 13.0 * (0.5 + 0.5 * spring(held / HOLD_IN)) * (1.0 + 0.6 * ease_out(pop))
+                let fade = a * ease_out(held / HOLD_IN) * (1.0 - ease(pop))
+                if t > p.t1 { f.ring((p.x1 - ox) * k, (p.y1 - oy) * k, r, u * (1.1 - 0.6 * pop), ink, fade) } else { f.ring(x, y, r, u * 1.1, ink, fade) }
+            }
+        }
+        // The frame dims round the cursor while the button is held, the lit circle closing in
+        // as it arrives and opening out again as it leaves.
+        .Spotlight => {
+            let on = level(ps, t, HOLD_IN, secs, false)
+            f.spotlight(x, y, u * 70.0 * (1.3 - 0.3 * on), u * 45.0, a * on)
+        }
+    }
+    if !look.show { return }
+    let dip = if look.press { level(ps, t, DIP_IN, DIP_OUT, true) } else { 0.0 }
+    f.cursor(poly, x, y, size * (1.0 - DIP * dip), rgb_to_yuv(hex_rgb(look.fill, 0xFFFFFF)), rgb_to_yuv(hex_rgb(look.outline, 0x000000)), idle_alpha(samples, i, t, look.hide_idle))
+}
+
+/// Writes the settings to settings.json.
+pub fn save_settings(s: Settings) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(settings_dir())?
+    std.sys.write_text(settings_path(), std.json.encode_pretty(s))?
+}
+
+/// The Settings page's cursor controls.
+pub fn draw_cursor_settings(a: App, mut v: ui.View<Msg>, head: ui.StyleId) {
+    let c = a.settings.look.cursor
+    section(mut v, "s-cur", "cursorarrow.rays", "Cursor", "How the pointer looks in the video.") { mut v =>
+        row_switch(mut v, "cur-show", "Show the cursor", "When it's hidden, clicks can still animate", c.show, .CursorShow)
+        row_switch(mut v, "cur-press", "Press animation", "The cursor dips on a click and springs back", c.press, .CursorPress)
+        row_choice(mut v, "cur-click", "Click animation", "Ripple, pulse, halo, spotlight or none", c.click.label(), .CursorClick)
+    }
+}
+
+/// Applies one of the Settings page's cursor controls and saves the settings.
+pub fn cursor_option(mut a: App, msg: Msg) needs { std.sys.Fs, std.sys.Env } {
+    match msg {
+        .CursorShow => a.settings.look.cursor.show = !a.settings.look.cursor.show
+        .CursorPress => a.settings.look.cursor.press = !a.settings.look.cursor.press
+        .CursorClick => a.settings.look.cursor.click = a.settings.look.cursor.click.next()
+        _ => return
+    }
+    save_settings(a.settings) catch { std.sys.IoError { path, .. } => a.status = "can't write $path" }
+}
+
+/// A mouse that moves right at 1200 px/s from (100, 100) for `secs` seconds, sampled at 120 Hz,
+/// wobbling `wobble` pixels up and down on alternate samples.
+priv fn sweep(secs: f64, wobble: f64) -> Vec<Cursor> {
+    let out: Vec<Cursor> = []
+    let n: f64 = 0.0
+    while n <= secs * 120.0 {
+        let off = if n.to_u64() % 2 == 0 { wobble } else { -wobble }
+        out.push(Cursor { t: n / 120.0, x: 100.0 + n * 10.0, y: 100.0 + off, down: false })
+        n += 1.0
+    }
+    out
+}
+
+/// A still mouse at (40, 40) that presses at 1 s and lets go at `up`.
+priv fn click_at(up: f64) -> Vec<Cursor> {
+    [
+        Cursor { t: 0.0, x: 40.0, y: 40.0, down: false },
+        Cursor { t: 1.0, x: 40.0, y: 40.0, down: true },
+        Cursor { t: up, x: 40.0, y: 40.0, down: false },
+    ]
+}
+
+/// A mid-grey 80x80 frame with `look` drawn on it at `t` over `samples`, one pixel per point.
+priv fn drawn(look: CursorLook, samples: [Cursor], t: f64) -> Frame {
+    let f = Frame.new(80, 80)
+    for value in mut f.y { value = 128 }
+    f.pointer(look, samples, cursor_index(samples, 0, t), t, arrow(), 0.0, 0.0, 1.0, 1.0)
+    f
+}
+
+/// How many luma pixels aren't the mid-grey `drawn` starts with.
+priv fn touched(f: Frame) -> u64 {
+    let n: u64 = 0
+    for value in f.y { if value != 128 { n += 1 } }
+    n
+}
+
+test "easing starts at 0, ends at 1 and never steps; the spring overshoots a little" {
+    assert ease_out(0.0) == 0.0 && ease_out(1.0) == 1.0 && ease_out(-1.0) == 0.0 && ease_out(2.0) == 1.0
+    assert spring(0.0) == 0.0 && spring(1.0) == 1.0
+    assert puff(0.0) == 0.0 && puff(1.0) == 0.0 && puff(0.2) > 0.85
+    let top: f64 = 0.0
+    let k: f64 = 0.0
+    while k < 1.0 {
+        // A 60 fps frame of a 0.45 s animation moves k by 0.037: nothing jumps in one.
+        assert ease_out(k + 0.037) >= ease_out(k) && ease_out(k + 0.037) - ease_out(k) < 0.12
+        assert std.f64.abs(spring(k + 0.037) - spring(k)) < 0.3
+        assert std.f64.abs(puff(k + 0.037) - puff(k)) < 0.3
+        top = std.f64.max(top, spring(k))
+        k += 0.01
+    }
+    assert top > 1.1 && top < 1.3
+}
+
+test "colours read as #RRGGBB and fall back when they aren't" {
+    assert hex_rgb("#007AFF", 1) == 0x007AFF && hex_rgb("#ffffff", 1) == 0xFFFFFF
+    assert hex_rgb("red", 7) == 7 && hex_rgb("#12345", 7) == 7 && hex_rgb("#12345G", 7) == 7 && hex_rgb("#-12345", 7) == 7
+}
+
+test "an old settings.json still loads, and a cursor look survives being saved" {
+    let s: Settings = std.json.decode("{\"look\":{\"cursor\":{\"show\":false}}}") catch { std.json.Bad { .. } => Settings { look: Look { cursor: CursorLook { click: .None } } } }
+    assert !s.look.cursor.show && s.look.cursor.click == .Ripple && s.look.cursor.click_secs == 0.45
+    let look = CursorLook { click: .Spotlight, fill: "#FF0000", hide_idle: 2.0 }
+    let back: CursorLook = std.json.decode(std.json.encode(look)) catch { std.json.Bad { .. } => CursorLook {} }
+    assert back == look
+    assert Click.None.next() == .Ripple && Click.Spotlight.next() == .None && Click.Halo.label() == "Halo"
+}
+
+test "the Settings controls change the cursor look and save it to settings.json" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        let a = App {}
+        cursor_option(mut a, .CursorClick)
+        cursor_option(mut a, .CursorClick)
+        cursor_option(mut a, .CursorShow)
+        cursor_option(mut a, .CursorPress)
+        let c = a.settings.look.cursor
+        assert c.click == .Halo && !c.show && !c.press && a.status == ""
+        let saved: Settings = std.json.decode(std.sys.Fs.read_text("/home/me/Library/Application Support/Vein/settings.json") ?? "") catch { std.json.Bad { .. } => Settings {} }
+        assert saved == a.settings
+        // Any other message is left alone.
+        cursor_option(mut a, .Tick)
+        assert a.settings == saved
+    }
+}
+
+test "the glide takes out jitter without trailing, rests exactly, and lands on a click" {
+    let s = sweep(1.0, 3.0)
+    let i = cursor_index(s, 0, 0.5)
+    // Raw: the wobble is all there. Smoothed: nearly gone, and still where the mouse is.
+    assert std.f64.abs(glide(s, i, 0.5, 0.0).y - 100.0) == 3.0
+    let p = glide(s, i, 0.5, 1.0)
+    assert std.f64.abs(p.y - 100.0) < 0.3
+    assert std.f64.abs(p.x - 700.0) < 1.0
+    // A frame later it has moved one frame's worth: no steps.
+    let q = glide(s, cursor_index(s, 0, 0.5 + 1.0 / 60.0), 0.5 + 1.0 / 60.0, 1.0)
+    assert std.f64.abs(q.x - p.x - 20.0) < 1.0
+
+    // A resting mouse isn't dragged toward its next move until the glide's window reaches it.
+    let rest = [Cursor { t: 0.0, x: 10.0, y: 10.0, down: false }, Cursor { t: 5.0, x: 60.0, y: 10.0, down: false }]
+    assert path_at(rest, 2.5) == Point { x: 10.0, y: 10.0 }
+    assert glide(rest, 0, 4.8, 1.0) == Point { x: 10.0, y: 10.0 }
+    let near = glide(rest, 0, 4.95, 1.0).x
+    assert near > 10.0 && near < 35.0
+    assert glide(rest, 1, 5.2, 1.0) == Point { x: 60.0, y: 10.0 }
+
+    // A press in mid-move: the cursor is drawn exactly where the button went down.
+    let c = sweep(1.0, 3.0)
+    for n in 60..c.len() { c[n].down = true }
+    assert glide(c, 60, c[60].t, 1.0) == Point { x: c[60].x, y: c[60].y }
+}
+
+test "the cursor fades out after a rest and is back before the next move" {
+    let s = [
+        Cursor { t: 0.0, x: 0.0, y: 0.0, down: false },
+        Cursor { t: 1.0, x: 5.0, y: 0.0, down: false },
+        Cursor { t: 10.0, x: 9.0, y: 0.0, down: false },
+        Cursor { t: 11.0, x: 9.0, y: 0.0, down: true },
+    ]
+    assert idle_alpha(s, 1, 2.9, 0.0) == 1.0
+    assert idle_alpha(s, 1, 2.9, 2.0) == 1.0
+    let going = idle_alpha(s, 1, 3.0 + IDLE_OUT / 2.0, 2.0)
+    assert going > 0.4 && going < 0.6
+    assert idle_alpha(s, 1, 3.0 + IDLE_OUT, 2.0) == 0.0 && idle_alpha(s, 1, 8.0, 2.0) == 0.0
+    let coming = idle_alpha(s, 1, 10.0 - IDLE_IN / 2.0, 2.0)
+    assert coming > 0.4 && coming < 0.6
+    assert idle_alpha(s, 2, 10.0, 2.0) == 1.0
+    // Held still with the button down isn't idle.
+    assert idle_alpha(s, 3, 20.0, 2.0) == 1.0
+    // And nothing is drawn while it's faded out.
+    assert touched(drawn(CursorLook { hide_idle: 2.0 }, s, 8.0)) == 0
+    assert touched(drawn(CursorLook { hide_idle: 2.0 }, s, 2.0)) > 100
+}
+
+test "presses are found with where they went down and came up" {
+    let s = [
+        Cursor { t: 0.0, x: 1.0, y: 1.0, down: false },
+        Cursor { t: 1.0, x: 2.0, y: 2.0, down: true },
+        Cursor { t: 1.5, x: 6.0, y: 2.0, down: true },
+        Cursor { t: 2.0, x: 8.0, y: 3.0, down: false },
+        Cursor { t: 2.1, x: 8.0, y: 3.0, down: true },
+    ]
+    assert presses(s, 0, 0.5, 1.0).len() == 0
+    assert presses(s, 2, 1.6, 1.0) == [Press { t0: 1.0, x0: 2.0, y0: 2.0 }]
+    let both = presses(s, 4, 2.2, 1.5)
+    assert both == [Press { t0: 1.0, x0: 2.0, y0: 2.0, t1: 2.0, x1: 8.0, y1: 3.0 }, Press { t0: 2.1, x0: 8.0, y0: 3.0 }]
+    // Looking back less far, the first press is only known to be old.
+    assert presses(s, 3, 2.05, 0.2) == [Press { t0: -OPEN, t1: 2.0, x1: 8.0, y1: 3.0 }]
+    assert presses(s, 4, 9.0, 1.0) == [Press { t0: 2.1, x0: 8.0, y0: 3.0 }]
+}
+
+test "the press dips the cursor to 85%, springs past full size on release and settles" {
+    let p = Press { t0: 1.0, t1: 2.0 }
+    assert p.level(0.9, DIP_IN, DIP_OUT, true) == 0.0
+    assert p.level(1.5, DIP_IN, DIP_OUT, true) == 1.0
+    let low: f64 = 0.0
+    let k: f64 = 2.0
+    while k < 2.0 + DIP_OUT {
+        // Frame to frame at 60 fps the cursor's size changes by under 6%.
+        assert std.f64.abs(p.level(k + 1.0 / 60.0, DIP_IN, DIP_OUT, true) - p.level(k, DIP_IN, DIP_OUT, true)) * DIP < 0.06
+        low = std.f64.min(low, p.level(k, DIP_IN, DIP_OUT, true))
+        k += 0.005
+    }
+    assert low < -0.1 && low > -0.3
+    assert p.level(2.0 + DIP_OUT, DIP_IN, DIP_OUT, true) == 0.0
+    // A click shorter than the dip only goes part of the way, and comes back from there.
+    let quick = Press { t0: 1.0, t1: 1.03 }
+    let top = quick.level(1.03, DIP_IN, DIP_OUT, true)
+    assert top > 0.5 && top < 0.9
+    assert std.f64.abs(quick.level(1.031, DIP_IN, DIP_OUT, true) - top) < 0.05
+    // A second press while the first settles adds to it: no jump back to full size.
+    assert level([quick, Press { t0: 1.05 }], 1.05, DIP_IN, DIP_OUT, true) == quick.level(1.05, DIP_IN, DIP_OUT, true)
+
+    // Drawn: the held cursor is smaller than the resting one.
+    let s = click_at(3.0)
+    let plain = CursorLook { click: .None, smooth: 0.0 }
+    assert touched(drawn(plain, s, 2.0)) < touched(drawn(plain, s, 0.5))
+    assert touched(drawn(CursorLook { click: .None, smooth: 0.0, press: false }, s, 2.0)) == touched(drawn(plain, s, 0.5))
+}
+
+test "a hidden cursor paints nothing, and a shown one is the arrow in its colours" {
+    let s = click_at(1.1)
+    assert touched(drawn(CursorLook { show: false, click: .None }, s, 0.5)) == 0
+    assert touched(drawn(CursorLook { show: false, click: .None }, s, 1.2)) == 0
+    // Hidden, a click still animates, but there's no arrow: its body stays untouched.
+    let ring = drawn(CursorLook { show: false }, s, 1.2)
+    assert touched(ring) > 0 && ring.y[44 * 80 + 42] == 128
+    let f = drawn(CursorLook { fill: "#FF0000", outline: "#FFFFFF", click: .None }, s, 0.5)
+    let red = rgb_to_yuv(0xFF0000)
+    assert f.y[50 * 80 + 42] == red.y && f.y[50 * 80 + 39] == 235 && f.y[70 * 80 + 70] == 128
+    assert f.v[25 * 40 + 21] > 200
+    // Twice the size reaches twice as far: the arrow's tail is where there was nothing.
+    assert f.y[70 * 80 + 53] == 128 && drawn(CursorLook { size: 2.0, click: .None }, s, 0.5).y[70 * 80 + 53] > 230
+}
+
+test "a ripple is a ring that grows from the click and is gone when its time is up" {
+    let s = click_at(1.05)
+    let look = CursorLook { show: false }
+    let blue = rgb_to_yuv(0x007AFF)
+    // A third of the way in the ring is 2 + 16 * ease_out(1/3) = 13.3 px out: on it the pixel
+    // is going blue, and the middle and the corners are untouched.
+    let f = drawn(look, s, 1.15)
+    assert f.y[40 * 80 + 53] < 122 && f.u[20 * 40 + 26] > 135
+    assert f.y[40 * 80 + 40] == 128 && f.y[40 * 80 + 46] == 128 && f.y[5 * 80 + 5] == 128
+    assert blue.y < 128
+    // Later it's further out and fainter.
+    let g = drawn(look, s, 1.3)
+    assert g.y[40 * 80 + 53] == 128 && g.y[40 * 80 + 57] < 128 && g.y[40 * 80 + 57] > f.y[40 * 80 + 53]
+    assert touched(drawn(look, s, 1.0)) == 0 && touched(drawn(look, s, 1.45)) == 0
+    // It stays where the click was while the mouse moves on.
+    let moved = [Cursor { t: 0.0, x: 40.0, y: 40.0, down: false }, Cursor { t: 1.0, x: 40.0, y: 40.0, down: true }, Cursor { t: 1.1, x: 70.0, y: 70.0, down: true }]
+    assert drawn(look, moved, 1.15).y[40 * 80 + 53] == f.y[40 * 80 + 53]
+    // Its colour, strength, size and length are the look's.
+    let red = drawn(CursorLook { show: false, click_colour: "#FF0000", click_alpha: 1.0 }, s, 1.15)
+    assert red.v[20 * 40 + 26] > 150 && red.y[40 * 80 + 53] < f.y[40 * 80 + 53]
+    assert drawn(CursorLook { show: false, click_size: 0.5 }, s, 1.15).y[40 * 80 + 46] < 128
+    assert touched(drawn(CursorLook { show: false, click_secs: 1.0 }, s, 1.6)) > 0
+}
+
+test "a pulse is a soft disc on the click: strongest in the middle, fading out and away" {
+    let s = click_at(1.05)
+    let look = CursorLook { show: false, click: .Pulse }
+    let f = drawn(look, s, 1.15)
+    let mid = f.y[40 * 80 + 40]
+    let edge = f.y[40 * 80 + 51]
+    assert mid < edge && edge < 128 && f.y[40 * 80 + 62] == 128
+    let g = drawn(look, s, 1.35)
+    assert g.y[40 * 80 + 40] > mid && g.y[40 * 80 + 40] < 128
+    assert touched(drawn(look, s, 1.45)) == 0
+}
+
+test "a halo rings the cursor while the button is held, follows it, and pops on release" {
+    let s = [
+        Cursor { t: 0.0, x: 30.0, y: 40.0, down: false },
+        Cursor { t: 1.0, x: 30.0, y: 40.0, down: true },
+        Cursor { t: 2.0, x: 50.0, y: 40.0, down: true },
+        Cursor { t: 3.0, x: 50.0, y: 40.0, down: false },
+    ]
+    let look = CursorLook { show: false, click: .Halo, smooth: 0.0 }
+    assert touched(drawn(look, s, 0.9)) == 0
+    // Held: a 13 px ring round the mouse, not there before the press, and it moves with it.
+    let f = drawn(look, s, 1.5)
+    assert f.y[40 * 80 + 43] < 122 && f.y[40 * 80 + 17] < 122 && f.y[40 * 80 + 30] == 128
+    let g = drawn(look, s, 2.5)
+    assert g.y[40 * 80 + 63] < 122 && g.y[40 * 80 + 43] == 128
+    // Let go: the ring grows from there and fades out.
+    let h = drawn(look, s, 3.15)
+    assert h.y[40 * 80 + 63] == 128 && h.y[40 * 80 + 68] < 128 && h.y[40 * 80 + 68] > g.y[40 * 80 + 63]
+    assert touched(drawn(look, s, 3.45)) == 0
+}
+
+test "a spotlight dims the frame round the cursor while the button is held" {
+    let s = click_at(2.0)
+    let look = CursorLook { show: false, click: .Spotlight, click_size: 0.2 }
+    assert touched(drawn(look, s, 0.9)) == 0
+    // Held: lit within 14 px, fully dimmed (60% toward black) beyond 23.
+    let f = drawn(look, s, 1.5)
+    assert f.y[40 * 80 + 40] == 128 && f.y[40 * 80 + 50] == 128
+    assert f.y[40 * 80 + 70] == 61 && f.y[2 * 80 + 2] == 61
+    let rim = f.y[40 * 80 + 58]
+    assert rim < 128 && rim > 61
+    // Arriving and leaving it's part-way; afterwards it's gone.
+    let coming = drawn(look, s, 1.05).y[2 * 80 + 2]
+    let going = drawn(look, s, 2.1).y[2 * 80 + 2]
+    assert coming > 61 && coming < 128 && going > 61 && going < 128
+    assert touched(drawn(look, s, 2.45)) == 0
+    // Colour is dimmed with it: a red frame goes toward grey-black, not toward red.
+    let red = Frame.new(80, 80)
+    for n in 0..red.v.len() { red.v[n] = 240 }
+    red.pointer(look, s, 1, 1.5, arrow(), 0.0, 0.0, 1.0, 1.0)
+    assert red.v[1 * 40 + 1] == 173 && red.v[20 * 40 + 20] == 240
+}
+
+/// How much is painted on a `drawn` frame: every pixel's distance from mid-grey, added up.
+priv fn mass(f: Frame) -> f64 {
+    let sum: f64 = 0.0
+    for value in f.y { sum += std.f64.abs(value.to_f64() - 128.0) }
+    sum
+}
+
+test "click animations arrive and leave over several frames at 30 and 60 fps: no pops" {
+    // A click held for 0.3 s. Nothing may appear or vanish in one frame: what's painted
+    // changes by a fraction of the most there ever is, and starts and ends at nothing.
+    let s = click_at(1.3)
+    for click in [Click.Ripple, Click.Pulse, Click.Halo, Click.Spotlight] {
+        for fps in [30.0f64, 60.0] {
+            let look = CursorLook { show: false, click, click_size: 0.5, click_colour: "#FFFFFF", click_alpha: 1.0 }
+            let most: f64 = 0.0
+            let step: f64 = 0.0
+            let before: f64 = 0.0
+            let n: f64 = 0.0
+            while n < 1.2 * fps {
+                let now = mass(drawn(look, s, 0.9 + n / fps))
+                most = std.f64.max(most, now)
+                step = std.f64.max(step, std.f64.abs(now - before))
+                before = now
+                n += 1.0
+            }
+            // (A ripple blooms fastest: half of all it ever paints arrives in one 30 fps frame.)
+            assert most > 0.0 && before == 0.0 && step / most < 18.0 / fps
+        }
+    }
+}

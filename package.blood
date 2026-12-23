@@ -1,0 +1,30 @@
+Package {
+    name: "vein"
+    version: "0.1.0"
+    entry: "vein.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["vein_*"]
+        // ponytail: third_party/ffmpeg is copied from Homebrew for dev; vendor LGPL dylibs for release.
+        macos: Link {
+            c_sources: ["capture_mac.m", "ocr_mac.m", "camera_mac.m", "keys_mac.m", "backdrop_mac.m", "source.c", "media.c"]
+            c_flags: ["-fobjc-arc", "-Wall"]
+            include_dirs: [".", "third_party/ffmpeg/include"]
+            lib_dirs: ["third_party/ffmpeg/lib"]
+            libs: ["avcodec", "avformat", "avutil", "swscale", "swresample"]
+            frameworks: ["ScreenCaptureKit", "Vision", "AVFoundation", "CoreText", "ImageIO", "AppKit", "CoreMedia", "CoreVideo", "CoreGraphics", "CoreAudio", "Foundation"]
+        }
+        // Windows (docs/windows.md): Desktop Duplication and WASAPI in capture_win.c; what isn't
+        // there yet in stubs_win.c. scripts/dev-ffmpeg-win.ps1 fetches third_party/ffmpeg.
+        windows: Link {
+            c_sources: ["capture_win.c", "stubs_win.c", "source.c", "media.c"]
+            c_flags: ["-Wall", "-DCOBJMACROS", "-DNOMINMAX", "-D_CRT_SECURE_NO_WARNINGS"]
+            include_dirs: [".", "third_party/ffmpeg/include"]
+            lib_dirs: ["third_party/ffmpeg/lib"]
+            libs: ["avcodec", "avformat", "avutil", "swscale", "swresample", "d3d11", "dxgi", "dwmapi", "ole32", "shcore", "shell32", "user32"]
+        }
+    }
+}

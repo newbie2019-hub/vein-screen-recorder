@@ -1,0 +1,260 @@
+// Settings people can change: the hotkeys, in `~/Library/Application Support/Vein/settings.json`
+// (written with the defaults on first run, so there's a file to edit), and starting at login
+// (a LaunchAgent that runs `vein --background`).
+namespace vein
+
+/// Each hotkey as modifiers and a key joined by "+": "ctrl+opt+r", "cmd+shift+5", "ctrl+f9".
+@derive(std.Json, Eq, Show)
+pub struct Hotkeys {
+    record: str = "ctrl+opt+r"
+    blur: str = "ctrl+opt+b"
+    /// Hold to zoom in on the mouse; tap to stay zoomed until the next tap.
+    zoom: str = "ctrl+opt+z"
+    draw: str = "ctrl+opt+d"
+    mic: str = "ctrl+opt+m"
+    sound: str = "ctrl+opt+s"
+    toolbar: str = "ctrl+opt+v"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Settings {
+    hotkeys: Hotkeys = Hotkeys {}
+    look: Look = Look {}
+    /// The export preset (`preset`): share, small, smooth or sharp.
+    preset: str = "share"
+    /// Seconds to count down before recording starts; 0 starts at once.
+    countdown: u32 = 0
+}
+
+/// A parsed hotkey: a macOS virtual key code and its modifiers.
+@derive(Copy, Eq, Show)
+pub struct Combo { code: u32, mods: ui.Mods }
+
+/// Key names and their macOS virtual key codes (ANSI layout).
+priv const KEY_NAMES: [str; 50] = [
+    "a", "s", "d", "f", "h", "g", "z", "x", "c", "v", "b", "q", "w", "e", "r", "y", "t", "1", "2", "3",
+    "4", "6", "5", "9", "7", "8", "0", "o", "u", "i", "p", "l", "j", "k", "n", "m", "space", "f1", "f2", "f3",
+    "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "tab",
+]
+priv const KEY_CODES: [u32; 50] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+    21, 22, 23, 25, 26, 28, 29, 31, 32, 34, 35, 37, 38, 40, 45, 46, 49, 122, 120, 99,
+    118, 96, 97, 98, 100, 101, 109, 103, 111, 48,
+]
+/// The same keys as Windows virtual-key codes.
+priv const KEY_CODES_WIN: [u32; 50] = [
+    65, 83, 68, 70, 72, 71, 90, 88, 67, 86, 66, 81, 87, 69, 82, 89, 84, 49, 50, 51,
+    52, 54, 53, 57, 55, 56, 48, 79, 85, 73, 80, 76, 74, 75, 78, 77, 32, 112, 113, 114,
+    115, 116, 117, 118, 119, 120, 121, 122, 123, 9,
+]
+
+/// A pressed key (`code`, a macOS or, `win`, Windows key code) and its modifiers (`mods`: 1 ⌘
+/// or Win, 2 ⇧, 4 ⌥ or Alt, 8 ⌃ or Ctrl) as a hotkey like "ctrl+opt+r". `None` for a key
+/// hotkeys can't use, or without ⌃, ⌥ or ⌘.
+pub fn combo_from(code: u32, mods: u32, win: bool) -> Option<str> {
+    let name = for i in 0..KEY_NAMES.len() {
+        if (if win { KEY_CODES_WIN[i] } else { KEY_CODES[i] }) == code { break Option.Some(KEY_NAMES[i]) }
+    } else { Option.None }
+    let n = name ?? return .None
+    if mods & 13 == 0 { return .None }
+    let parts: Vec<str> = []
+    if mods & 8 != 0 { parts.push("ctrl") }
+    if mods & 4 != 0 { parts.push("opt") }
+    if mods & 2 != 0 { parts.push("shift") }
+    if mods & 1 != 0 { parts.push("cmd") }
+    parts.push(n)
+    .Some(std.text.join(parts, "+"))
+}
+
+/// "ctrl+opt+r" -> the R key with ⌃⌥. `None` for an unknown key or no modifier (a bare key
+/// would stop that key typing anywhere).
+pub fn parse_combo(s: str) -> Option<Combo> {
+    parse_combo_on(s, std.os.target() is .Windows)
+}
+
+/// `parse_combo` for macOS, or with `win` for Windows: virtual-key codes, and `ui`'s names
+/// for the modifiers there (Ctrl is its `cmd`, the Windows key its `ctrl`).
+pub fn parse_combo_on(s: str, win: bool) -> Option<Combo> {
+    let mods = ui.Mods {}
+    let code: Option<u32> = .None
+    for part in std.text.ascii_lower_str(s).split("+") {
+        let p = std.text.trim(part)
+        if p == "ctrl" || p == "control" { mods.ctrl = true }
+        else if p == "opt" || p == "option" || p == "alt" { mods.opt = true }
+        else if p == "cmd" || p == "command" || p == "win" { mods.cmd = true }
+        else if p == "shift" { mods.shift = true }
+        else {
+            let found = for i in 0..KEY_NAMES.len() { if KEY_NAMES[i] == p { break Option.Some(if win { KEY_CODES_WIN[i] } else { KEY_CODES[i] }) } } else { Option.None }
+            if found is .None || code is .Some(_) { return .None }
+            code = found
+        }
+    }
+    let c = code ?? return .None
+    if !(mods.ctrl || mods.opt || mods.cmd) { return .None }
+    if win {
+        let ctrl = mods.ctrl
+        mods.ctrl = mods.cmd
+        mods.cmd = ctrl
+    }
+    .Some(Combo { code: c, mods })
+}
+
+/// "ctrl+opt+r" -> "⌃⌥R" (on Windows "Ctrl+Alt+R"), for the toolbar.
+pub fn combo_label(s: str) -> str {
+    combo_label_on(s, std.os.target() is .Windows)
+}
+
+pub fn combo_label_on(s: str, win: bool) -> str {
+    let out = ""
+    let key = ""
+    for part in std.text.ascii_lower_str(s).split("+") {
+        let p = std.text.trim(part)
+        if p == "ctrl" || p == "control" { out.push(if win { "Ctrl+" } else { "⌃" }) }
+        else if p == "opt" || p == "option" || p == "alt" { out.push(if win { "Alt+" } else { "⌥" }) }
+        else if p == "shift" { out.push(if win { "Shift+" } else { "⇧" }) }
+        else if p == "cmd" || p == "command" || p == "win" { out.push(if win { "Win+" } else { "⌘" }) }
+        else { key = std.text.ascii_upper_str(p) }
+    }
+    "$out$key"
+}
+
+/// Where finished videos go: `~/Movies/Vein`, or `Videos\Vein` on Windows.
+pub fn movies_dir() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows { return std.path.join(std.sys.Env.var("USERPROFILE") ?? ".", "Videos/Vein") }
+    std.path.join(std.sys.Env.var("HOME") ?? ".", "Movies/Vein")
+}
+
+pub fn settings_dir() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows { return std.path.join(std.sys.Env.var("APPDATA") ?? ".", "Vein") }
+    std.path.join(std.sys.Env.var("HOME") ?? ".", "Library/Application Support/Vein")
+}
+
+pub fn settings_path() -> str needs { std.sys.Env } {
+    std.path.join(settings_dir(), "settings.json")
+}
+
+/// Reads the settings, writing the defaults first if there's no file yet. A file that can't
+/// be read gives the defaults and says why.
+pub fn load_settings() -> (Settings, str) needs { std.sys.Fs, std.sys.Env } {
+    let path = settings_path()
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => {
+            let d = Settings {}
+            try {
+                std.sys.Fs.make_dir_all(settings_dir())?
+                std.sys.write_text(path, std.json.encode_pretty(d))?
+            } catch { _ => {} }
+            return (d, "")
+        }
+    }
+    let s: Settings = std.json.decode(text) catch {
+        _ => return (Settings {}, "settings.json isn't valid: using the default hotkeys")
+    }
+    (s, "")
+}
+
+priv const LOGIN_LABEL: str = "dev.vein.recorder"
+
+pub fn login_plist() -> str needs { std.sys.Env } {
+    // ponytail: on Windows, a script in the Startup folder (a console flashes at login);
+    // the HKCU Run key through a shim if that bothers anyone.
+    if std.os.target() is .Windows { return std.path.join(std.sys.Env.var("APPDATA") ?? ".", "Microsoft/Windows/Start Menu/Programs/Startup/Vein.cmd") }
+    std.path.join(std.sys.Env.var("HOME") ?? ".", "Library/LaunchAgents/${LOGIN_LABEL}.plist")
+}
+
+pub fn login_on() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let _ = std.sys.Fs.read_text(login_plist()) catch { _ => return false }
+    true
+}
+
+fn xml_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+/// A LaunchAgent that runs this program with `--background` at login.
+pub fn login_agent(exe: str) -> str {
+    """
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>${LOGIN_LABEL}</string>
+  <key>ProgramArguments</key><array><string>${xml_escape(exe)}</string><string>--background</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
+</dict>
+</plist>
+"""
+}
+
+/// The Windows Startup script that runs this program with `--background` at login.
+pub fn login_script(exe: str) -> str {
+    "@start \"\" \"$exe\" --background\r\n"
+}
+
+pub fn set_login(on: bool) needs { Rec, std.sys.Fs, std.sys.Env } fails { Failed, std.sys.IoError } {
+    let path = login_plist()
+    if !on {
+        if login_on() { std.sys.Fs.remove_tree(path)? }
+        return
+    }
+    let buf = Vec.zeroed_u8(4096)
+    let n = Rec.exe_path(mut buf)
+    if n == 0 { fail Failed { why: "can't find where vein is installed" } }
+    let exe = std.text.from_utf8_slice(buf.slice(0, n)) ?? ""
+    if std.os.target() is .Windows { return std.sys.write_text(path, login_script(exe))? }
+    std.sys.Fs.make_dir_all(std.path.join(std.sys.Env.var("HOME") ?? ".", "Library/LaunchAgents"))?
+    std.sys.write_text(path, login_agent(exe))?
+}
+
+test "hotkeys parse into key codes and modifiers, and read back as symbols" {
+    let c = parse_combo("ctrl+opt+r") ?? Combo { code: 999, mods: ui.Mods {} }
+    assert c.code == 15 && c.mods.ctrl && c.mods.opt && !c.mods.cmd
+    assert (parse_combo("Cmd+Shift+5") ?? c).code == 23
+    assert (parse_combo("ctrl+f9") ?? c).code == 101
+    assert parse_combo("r") is .None
+    assert parse_combo("shift+r") is .None
+    assert parse_combo("ctrl+nope") is .None
+    assert combo_label("ctrl+opt+z") == "⌃⌥Z"
+}
+
+test "on Windows hotkeys are virtual-key codes, Ctrl is ui's cmd and the Windows key its ctrl" {
+    let none = Combo { code: 999, mods: ui.Mods {} }
+    let c = parse_combo_on("ctrl+opt+r", true) ?? none
+    assert c.code == 82 && c.mods.cmd && c.mods.opt && !c.mods.ctrl
+    let w = parse_combo_on("win+shift+5", true) ?? none
+    assert w.code == 53 && w.mods.ctrl && w.mods.shift && !w.mods.cmd
+    assert (parse_combo_on("ctrl+f9", true) ?? none).code == 120
+    assert (parse_combo_on("alt+space", true) ?? none).code == 32
+    assert parse_combo_on("shift+r", true) is .None
+    assert combo_label_on("ctrl+opt+z", true) == "Ctrl+Alt+Z"
+    assert combo_label_on("ctrl+opt+z", false) == "⌃⌥Z"
+    // Every key has a code on both systems.
+    assert KEY_NAMES.len() == KEY_CODES.len() && KEY_NAMES.len() == KEY_CODES_WIN.len()
+    for i in 0..KEY_NAMES.len() {
+        let name = KEY_NAMES[i]
+        if name.len() == 1 { assert KEY_CODES_WIN[i] == std.text.ascii_upper_str(name).byte(0).to_u32() }
+    }
+    assert login_script("C:\\Program Files\\Vein\\vein.exe") == "@start \"\" \"C:\\Program Files\\Vein\\vein.exe\" --background\r\n"
+}
+
+test "a settings file may leave hotkeys out" {
+    let s: Settings = std.json.decode("{\"hotkeys\":{\"record\":\"cmd+shift+2\"}}") catch { _ => Settings { hotkeys: Hotkeys { record: "failed" } } }
+    assert s.hotkeys.record == "cmd+shift+2" && s.hotkeys.zoom == "ctrl+opt+z"
+}
+
+test "the login item runs this program in the background" {
+    let p = login_agent("/Users/a b/vein & co/vein")
+    assert p.contains("<string>/Users/a b/vein &amp; co/vein</string><string>--background</string>")
+    assert p.contains("<key>RunAtLoad</key><true/>")
+}
+
+test "a pressed key becomes a hotkey that parses back to it" {
+    assert combo_from(15, 12, false) == .Some("ctrl+opt+r")
+    assert combo_from(15, 3, false) == .Some("shift+cmd+r")
+    assert combo_from(15, 2, false) == .None
+    assert combo_from(82, 12, true) == .Some("ctrl+opt+r")
+    let c = parse_combo_on(combo_from(6, 12, false) ?? "", false) ?? Combo { code: 0, mods: ui.Mods {} }
+    assert c.code == 6 && c.mods.ctrl && c.mods.opt && !c.mods.cmd
+}
+

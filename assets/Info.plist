@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Vein</string>
+  <key>CFBundleDisplayName</key><string>Vein</string>
+  <!-- The same as the LaunchAgent label in settings.blood. -->
+  <key>CFBundleIdentifier</key><string>dev.vein.recorder</string>
+  <key>CFBundleExecutable</key><string>Vein</string>
+  <key>CFBundleIconFile</key><string>Vein</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <!-- scripts/bundle.sh sets both versions from package.blood. -->
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>0.1.0</string>
+  <!-- 15.0 is what the code needs (SCStreamConfiguration.captureMicrophone). scripts/bundle.sh
+       raises it to the newest macOS any bundled library was built for. -->
+  <key>LSMinimumSystemVersion</key><string>15.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.video</string>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <!-- Screen Recording and Input Monitoring have no usage text: macOS words those prompts
+       itself and names the app from this bundle. -->
+  <key>NSCameraUsageDescription</key><string>Vein shows your camera in a bubble over your screen recordings.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Vein records your voice with your screen recordings.</string>
+  <key>NSHumanReadableCopyright</key><string>MIT licence. Bundled libraries keep their own licences: see Resources/licenses.</string>
+</dict>
+</plist>

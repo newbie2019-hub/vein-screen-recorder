@@ -1,0 +1,473 @@
+// Drawing overlay marks: pen strokes, lines, arrows, boxes and ellipses drawn over a recording.
+// They're stored as timed events like blurs and zooms, hit-tested and resized by the overlay,
+// and painted into each exported frame.
+namespace vein
+
+/// The kinds of mark.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Tool { Pen, Line, Arrow, Rect, Ellipse }
+
+/// A point in source pixels, drawn `t` seconds after recording started.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Ink { x: f64, y: f64, t: f64 }
+
+/// One drawn mark, on screen from `start` to `end` seconds. A pen's `pts` are its stroke, and
+/// play back as they were drawn. A line or arrow runs from `pts[0]` to `pts[1]`; for a box or
+/// ellipse they are opposite corners. `rgb` is 0xRRGGBB and `width` is in source pixels.
+@derive(std.Json, Eq, Show)
+pub struct Mark { tool: Tool, pts: Vec<Ink>, rgb: u32, width: f64, start: f64, end: f64 }
+
+/// A colour in BT.709 limited-range YUV, as the encoder takes it.
+@derive(Copy, Eq, Show)
+pub struct Yuv { y: u8, u: u8, v: u8 }
+
+/// An arrow head's strokes are this many stroke widths long (never longer than the shaft), at
+/// 28 degrees either side of it.
+priv const HEAD: f64 = 4.0
+priv const HEAD_COS: f64 = 0.882947592858927
+priv const HEAD_SIN: f64 = 0.469471562785891
+/// Line segments in an ellipse's outline.
+priv const ELLIPSE_SEGMENTS: u64 = 64
+
+/// The box around the mark's points (not counting the stroke's width).
+pub fn Mark.bounds(m: Mark) -> Rect {
+    if m.pts.is_empty() { return Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    let x0 = m.pts[0].x
+    let y0 = m.pts[0].y
+    let x1 = x0
+    let y1 = y0
+    for p in m.pts {
+        x0 = std.f64.min(x0, p.x)
+        y0 = std.f64.min(y0, p.y)
+        x1 = std.f64.max(x1, p.x)
+        y1 = std.f64.max(y1, p.y)
+    }
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+/// How many of the mark's points are on screen at `now`: none outside `start..end`, a pen's
+/// points drawn so far, otherwise all of them.
+pub fn Mark.shown(m: Mark, now: f64) -> u64 {
+    if now < m.start || now > m.end { return 0 }
+    if !(m.tool is .Pen) { return m.pts.len() }
+    let n: u64 = 0
+    while n < m.pts.len() && m.pts[n].t <= now { n += 1 }
+    n
+}
+
+/// The polylines to stroke, each joined end to end: a pen's points, a line, an arrow's shaft
+/// then its head (wing, tip, wing), a closed box, a closed ellipse. Empty until the mark has
+/// the points its tool needs.
+pub fn Mark.outline(m: Mark) -> Vec<Vec<Ink>> {
+    if m.tool is .Pen { return if m.pts.is_empty() { [] } else { [m.pts.clone()] } }
+    if m.pts.len() < 2 { return [] }
+    let a = m.pts[0]
+    let b = m.pts[1]
+    let t = a.t
+    match m.tool {
+        .Pen | .Line => [[a, b]]
+        .Arrow => {
+            let len = std.f64.hypot(a.x - b.x, a.y - b.y)
+            if len == 0.0 { return [[a, b]] }
+            // Back from the tip along the shaft, turned either way.
+            let head = std.f64.min(HEAD * m.width, len)
+            let ux = (a.x - b.x) / len * head
+            let uy = (a.y - b.y) / len * head
+            let left = Ink { x: b.x + ux * HEAD_COS - uy * HEAD_SIN, y: b.y + ux * HEAD_SIN + uy * HEAD_COS, t }
+            let right = Ink { x: b.x + ux * HEAD_COS + uy * HEAD_SIN, y: b.y - ux * HEAD_SIN + uy * HEAD_COS, t }
+            [[a, b], [left, b, right]]
+        }
+        .Rect => [[a, Ink { x: b.x, y: a.y, t }, b, Ink { x: a.x, y: b.y, t }, a]]
+        .Ellipse => {
+            let cx = (a.x + b.x) / 2.0
+            let cy = (a.y + b.y) / 2.0
+            let rx = std.f64.abs(b.x - a.x) / 2.0
+            let ry = std.f64.abs(b.y - a.y) / 2.0
+            let ring: Vec<Ink> = Vec.with_capacity(ELLIPSE_SEGMENTS + 1)
+            for i in 0..=ELLIPSE_SEGMENTS {
+                // The last point is the first again, exactly.
+                let turn = std.f64.TAU * (i % ELLIPSE_SEGMENTS).to_f64() / ELLIPSE_SEGMENTS.to_f64()
+                ring.push(Ink { x: cx + rx * std.f64.cos(turn), y: cy + ry * std.f64.sin(turn), t })
+            }
+            [ring]
+        }
+    }
+}
+
+/// Squared distance from (x, y) to the segment from `a` to `b`.
+priv fn seg_d2(x: f64, y: f64, a: Ink, b: Ink) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len2 = dx * dx + dy * dy
+    let k = if len2 > 0.0 { std.f64.clamp(((x - a.x) * dx + (y - a.y) * dy) / len2, 0.0, 1.0) } else { 0.0 }
+    let ex = a.x + k * dx - x
+    let ey = a.y + k * dy - y
+    ex * ex + ey * ey
+}
+
+/// Is (x, y) on the mark, give or take `slop`? A stroke counts within half its width; a box or
+/// an ellipse counts anywhere in its box, so clicking inside the shape selects it too.
+pub fn Mark.hit(m: Mark, x: f64, y: f64, slop: f64) -> bool {
+    let reach = m.width / 2.0 + slop
+    if m.tool is .Rect | .Ellipse {
+        let b = m.bounds()
+        return m.pts.len() >= 2 && x >= b.x - reach && x <= b.x + b.w + reach && y >= b.y - reach && y <= b.y + b.h + reach
+    }
+    for line in m.outline() {
+        for i in 0..line.len() {
+            let from = line[if i > 0 { i - 1 } else { 0 }]
+            if seg_d2(x, y, from, line[i]) <= reach * reach { return true }
+        }
+    }
+    false
+}
+
+/// Every point as `(p - from) * scale + to`, per axis.
+priv fn Mark.mapped(m: Mark, fx: f64, fy: f64, sx: f64, sy: f64, tx: f64, ty: f64) -> Mark {
+    Mark {
+        tool: m.tool, rgb: m.rgb, width: m.width, start: m.start, end: m.end,
+        pts: [Ink { x: (p.x - fx) * sx + tx, y: (p.y - fy) * sy + ty, t: p.t } for p in m.pts],
+    }
+}
+
+/// The mark shifted by (dx, dy).
+pub fn Mark.moved(m: Mark, dx: f64, dy: f64) -> Mark {
+    m.mapped(0.0, 0.0, 1.0, 1.0, dx, dy)
+}
+
+/// The mark stretched so its bounds become `to`. An axis the mark has no size on (a vertical
+/// line's width) only moves.
+pub fn Mark.resized(m: Mark, to: Rect) -> Mark {
+    let b = m.bounds()
+    let sx = if b.w > 0.0 { to.w / b.w } else { 1.0 }
+    let sy = if b.h > 0.0 { to.h / b.h } else { 1.0 }
+    m.mapped(b.x, b.y, sx, sy, to.x, to.y)
+}
+
+/// Corner `i` of `r`, clockwise from the top left: 0 top-left, 1 top-right, 2 bottom-right,
+/// 3 bottom-left. These are where a selected mark's resize handles go.
+pub fn Rect.corner(r: Rect, i: u64) -> Point {
+    Point { x: if i == 1 || i == 2 { r.x + r.w } else { r.x }, y: if i >= 2 { r.y + r.h } else { r.y } }
+}
+
+/// The corner handle of `r` under (x, y), give or take `slop`: the nearest, if several are.
+pub fn handle_at(r: Rect, x: f64, y: f64, slop: f64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let near = slop
+    for i in 0..4u64 {
+        let c = r.corner(i)
+        let d = std.f64.max(std.f64.abs(x - c.x), std.f64.abs(y - c.y))
+        if d <= near {
+            near = d
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// `r` after dragging `corner` to (x, y): the opposite corner stays put, and the box stays at
+/// least a pixel each way, flipping over if the drag crosses it.
+pub fn drag_corner(r: Rect, corner: u64, x: f64, y: f64) -> Rect {
+    let fixed = r.corner((corner + 2) % 4)
+    Rect {
+        x: std.f64.min(x, fixed.x), y: std.f64.min(y, fixed.y),
+        w: std.f64.max(std.f64.abs(x - fixed.x), 1.0), h: std.f64.max(std.f64.abs(y - fixed.y), 1.0),
+    }
+}
+
+/// 0xRRGGBB as BT.709 limited-range YUV: Y 16..235, U and V 16..240.
+pub fn rgb_to_yuv(rgb: u32) -> Yuv {
+    let r = ((rgb >> 16) & 255).to_f64()
+    let g = ((rgb >> 8) & 255).to_f64()
+    let b = (rgb & 255).to_f64()
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    Yuv {
+        y: (16.5 + luma * 219.0 / 255.0).to_u8(),
+        u: (128.5 + (b - luma) / 1.8556 * 224.0 / 255.0).to_u8(),
+        v: (128.5 + (r - luma) / 1.5748 * 224.0 / 255.0).to_u8(),
+    }
+}
+
+/// One mark's coverage of the frame, 0 to 255 per pixel, over the box of pixels it can reach.
+/// Strokes raise it to their own coverage instead of adding, so a stroke's joins and a pen
+/// crossing itself are no darker than the rest. `lo..hi` is the span each row touched.
+priv struct Stencil { x0: u64, y0: u64, w: u64, h: u64, cov: Vec<u8>, lo: Vec<u64>, hi: Vec<u64> }
+
+/// Covers a round-capped stroke of half-width `r` from (ax, ay) to (bx, by), in frame pixels.
+/// A pixel is covered by how far inside the stroke's edge its centre is, up to one pixel.
+priv fn Stencil.stroke(mut s: Stencil, ax: f64, ay: f64, bx: f64, by: f64, r: f64) {
+    let x = ax - s.x0.to_f64()
+    let y = ay - s.y0.to_f64()
+    let dx = bx - ax
+    let dy = by - ay
+    let len2 = dx * dx + dy * dy
+    let inv = if len2 > 0.0 { 1.0 / len2 } else { 0.0 }
+    let reach = r + 0.5
+    let none = reach * reach
+    let full = (r - 0.5) * (r - 0.5)
+    for row in px(std.f64.min(y, y + dy) - reach, s.h)..px(std.f64.max(y, y + dy) + reach + 1.0, s.h) {
+        let cy = row.to_f64() + 0.5
+        // Only the part of the segment within reach of this row can touch it.
+        let k0 = if dy == 0.0 { 0.0 } else { std.f64.clamp((cy - reach - y) / dy, 0.0, 1.0) }
+        let k1 = if dy == 0.0 { 1.0 } else { std.f64.clamp((cy + reach - y) / dy, 0.0, 1.0) }
+        let c0 = px(x + std.f64.min(k0 * dx, k1 * dx) - reach, s.w)
+        let c1 = px(x + std.f64.max(k0 * dx, k1 * dx) + reach + 1.0, s.w)
+        if c1 <= c0 { continue }
+        s.lo[row] = std.num.min(s.lo[row], c0)
+        s.hi[row] = std.num.max(s.hi[row], c1)
+        let base = row * s.w
+        for col in c0..c1 {
+            let cx = col.to_f64() + 0.5
+            let k = std.f64.clamp(((cx - x) * dx + (cy - y) * dy) * inv, 0.0, 1.0)
+            let ex = x + k * dx - cx
+            let ey = y + k * dy - cy
+            let d2 = ex * ex + ey * ey
+            if d2 >= none { continue }
+            let c: u8 = if d2 <= full { 255 } else { ((reach - std.f64.sqrt(d2)) * 255.0 + 0.5).to_u8() }
+            if c > s.cov[base + col] { s.cov[base + col] = c }
+        }
+    }
+}
+
+/// Strokes a polyline of source-pixel points (a single point makes a dot).
+priv fn Stencil.path(mut s: Stencil, pts: [Ink], ox: f64, oy: f64, k: f64, r: f64) {
+    let first: u64 = if pts.len() > 1 { 1 } else { 0 }
+    for i in first..pts.len() {
+        let a = pts[i - first]
+        let b = pts[i]
+        s.stroke((a.x - ox) * k, (a.y - oy) * k, (b.x - ox) * k, (b.y - oy) * k, r)
+    }
+}
+
+/// `a` blended toward `b` by `c` out of `max`.
+priv fn blend(a: u8, b: u8, c: u64, max: u64) -> u8 {
+    ((a.to_u64() * (max - c) + b.to_u64() * c + max / 2) / max).to_u8()
+}
+
+/// Paints the mark as it is at `now` seconds. Source pixel `p` lands on output pixel
+/// `(p - o) * k`: `o` is the top left of the export's crop and `k` its output pixels per source
+/// pixel. Strokes are anti-aliased with round caps and joins, and stay at least a pixel wide.
+pub fn Frame.mark(mut f: Frame, m: Mark, now: f64, ox: f64, oy: f64, k: f64) {
+    let n = m.shown(now)
+    if n == 0 || k <= 0.0 { return }
+    let r = std.f64.max(m.width * k, 1.0) / 2.0
+    // Everything painted is within `grow` of the mark's points: half the stroke, its soft edge,
+    // and for an arrow its head.
+    let grow = r + 1.0 + (if m.tool is .Arrow { HEAD * m.width * k } else { 0.0 })
+    let b = m.bounds()
+    let x0 = px((b.x - ox) * k - grow, f.w) & ~1
+    let y0 = px((b.y - oy) * k - grow, f.h) & ~1
+    let x1 = std.num.min(f.w, (px((b.x + b.w - ox) * k + grow + 1.0, f.w) + 1) & ~1)
+    let y1 = std.num.min(f.h, (px((b.y + b.h - oy) * k + grow + 1.0, f.h) + 1) & ~1)
+    if x1 <= x0 || y1 <= y0 { return }
+    let w = x1 - x0
+    let h = y1 - y0
+    // ponytail: a fresh stencil per mark per frame, and a box or ellipse scans its whole inside
+    // (about 0.5 ms for a full-screen box at 1080p). Lend one stencil from the exporter, or
+    // track which tiles were touched, if exports crawl.
+    let s = Stencil { x0, y0, w, h, cov: Vec.zeroed_u8(w * h), lo: Vec.filled(h, w), hi: Vec.filled(h, 0) }
+    if m.tool is .Pen {
+        s.path(m.pts[..n], ox, oy, k, r)
+    } else {
+        for line in m.outline() { s.path(line, ox, oy, k, r) }
+    }
+
+    let c = rgb_to_yuv(m.rgb)
+    for row in 0..h {
+        let at = (y0 + row) * f.w + x0
+        for col in s.lo[row]..s.hi[row] {
+            let a = s.cov[row * w + col]
+            if a != 0 { f.y[at + col] = blend(f.y[at + col], c.y, a.to_u64(), 255) }
+        }
+    }
+    // A chroma pixel takes the colour by the mean coverage of its four luma pixels. The stencil
+    // starts on an even pixel, so its 2x2 blocks are the frame's.
+    for row in 0..(h / 2) {
+        let top = 2 * row
+        let lo = std.num.min(s.lo[top], s.lo[top + 1]) / 2
+        let hi = std.num.min((std.num.max(s.hi[top], s.hi[top + 1]) + 1) / 2, w / 2)
+        let at = (y0 / 2 + row) * (f.w / 2) + x0 / 2
+        for col in lo..hi {
+            let i = top * w + 2 * col
+            let a = s.cov[i].to_u64() + s.cov[i + 1].to_u64() + s.cov[i + w].to_u64() + s.cov[i + w + 1].to_u64()
+            if a != 0 {
+                f.u[at + col] = blend(f.u[at + col], c.u, a, 1020)
+                f.v[at + col] = blend(f.v[at + col], c.v, a, 1020)
+            }
+        }
+    }
+}
+
+priv fn line_mark(tool: Tool, ax: f64, ay: f64, bx: f64, by: f64) -> Mark {
+    Mark { tool, pts: [Ink { x: ax, y: ay, t: 0.0 }, Ink { x: bx, y: by, t: 0.0 }], rgb: 0xFF0000, width: 4.0, start: 0.0, end: 10.0 }
+}
+
+test "marks survive events.json" {
+    let m = line_mark(.Arrow, 1.5, 2.0, 30.0, 40.0)
+    let back: Mark = std.json.decode(std.json.encode(m))?
+    assert back == m
+}
+
+test "a stroke is hit along its width, a shape anywhere in its box" {
+    let line = line_mark(.Line, 10.0, 10.0, 110.0, 10.0)
+    assert line.hit(60.0, 11.5, 0.0)
+    assert !line.hit(60.0, 13.0, 0.0)
+    assert line.hit(60.0, 13.0, 2.0)
+    assert !line.hit(115.0, 10.0, 0.0)
+
+    let pen = Mark { tool: .Pen, pts: [Ink { x: 0.0, y: 0.0, t: 0.0 }, Ink { x: 50.0, y: 0.0, t: 0.1 }, Ink { x: 50.0, y: 50.0, t: 0.2 }], rgb: 0, width: 2.0, start: 0.0, end: 9.0 }
+    assert pen.hit(50.0, 25.0, 0.5)
+    assert !pen.hit(25.0, 25.0, 0.5)
+
+    // An arrow's head counts: this point is on a wing, well off the shaft.
+    let arrow = line_mark(.Arrow, 0.0, 50.0, 100.0, 50.0)
+    let wing = arrow.outline()[1][0]
+    assert wing.y != 50.0 && arrow.hit(wing.x, wing.y, 0.0)
+    assert !line_mark(.Line, 0.0, 50.0, 100.0, 50.0).hit(wing.x, wing.y, 0.0)
+
+    for tool in [Tool.Rect, Tool.Ellipse] {
+        let shape = line_mark(tool, 100.0, 80.0, 20.0, 20.0)
+        assert shape.hit(60.0, 50.0, 0.0)
+        assert shape.hit(20.0, 50.0, 0.0)
+        assert shape.hit(18.5, 50.0, 0.0)
+        assert !shape.hit(10.0, 50.0, 0.0)
+        assert shape.hit(10.0, 50.0, 8.0)
+    }
+}
+
+test "outlines: a closed box, a closed ellipse, an arrow with a head" {
+    let rect = line_mark(.Rect, 10.0, 20.0, 50.0, 40.0).outline()
+    assert rect.len() == 1 && rect[0].len() == 5 && rect[0][0] == rect[0][4]
+    assert rect[0][1] == Ink { x: 50.0, y: 20.0, t: 0.0 } && rect[0][3] == Ink { x: 10.0, y: 40.0, t: 0.0 }
+
+    let ring = line_mark(.Ellipse, 10.0, 20.0, 50.0, 40.0).outline()
+    assert ring[0].len() == 65 && ring[0][0] == ring[0][64]
+    assert ring[0][0] == Ink { x: 50.0, y: 30.0, t: 0.0 }
+    assert std.f64.abs(ring[0][16].x - 30.0) < 0.000001 && std.f64.abs(ring[0][16].y - 40.0) < 0.000001
+
+    // Width 4, so the head's strokes are 16 long, back from the tip and either side of the shaft.
+    let arrow = line_mark(.Arrow, 0.0, 50.0, 100.0, 50.0).outline()
+    assert arrow.len() == 2 && arrow[0].len() == 2 && arrow[1].len() == 3
+    assert arrow[1][1] == Ink { x: 100.0, y: 50.0, t: 0.0 }
+    assert std.f64.abs(std.f64.hypot(arrow[1][0].x - 100.0, arrow[1][0].y - 50.0) - 16.0) < 0.000001
+    assert arrow[1][0].x < 100.0 && arrow[1][2].x == arrow[1][0].x
+    assert (arrow[1][0].y - 50.0) * (arrow[1][2].y - 50.0) < 0.0
+
+    assert line_mark(.Line, 1.0, 2.0, 3.0, 4.0).outline()[0].len() == 2
+    assert Mark { tool: .Rect, pts: [Ink { x: 1.0, y: 1.0, t: 0.0 }], rgb: 0, width: 1.0, start: 0.0, end: 1.0 }.outline().is_empty()
+}
+
+test "corner handles are found, and dragging one keeps the opposite corner" {
+    let r = Rect { x: 10.0, y: 20.0, w: 100.0, h: 50.0 }
+    assert handle_at(r, 11.0, 19.0, 4.0) == .Some(0)
+    assert handle_at(r, 110.0, 20.0, 4.0) == .Some(1)
+    assert handle_at(r, 112.0, 72.0, 4.0) == .Some(2)
+    assert handle_at(r, 8.0, 70.0, 4.0) == .Some(3)
+    assert handle_at(r, 60.0, 20.0, 4.0) == .None
+    // Handles that overlap: the nearest wins.
+    assert handle_at(Rect { x: 0.0, y: 0.0, w: 4.0, h: 4.0 }, 3.0, 0.5, 6.0) == .Some(1)
+
+    assert drag_corner(r, 0, 0.0, 0.0) == Rect { x: 0.0, y: 0.0, w: 110.0, h: 70.0 }
+    assert drag_corner(r, 1, 60.0, 30.0) == Rect { x: 10.0, y: 30.0, w: 50.0, h: 40.0 }
+    assert drag_corner(r, 2, 60.0, 30.0) == Rect { x: 10.0, y: 20.0, w: 50.0, h: 10.0 }
+    assert drag_corner(r, 3, 60.0, 30.0) == Rect { x: 60.0, y: 20.0, w: 50.0, h: 10.0 }
+    // Past the opposite corner the box flips, and it never collapses.
+    assert drag_corner(r, 2, 0.0, 0.0) == Rect { x: 0.0, y: 0.0, w: 10.0, h: 20.0 }
+    assert drag_corner(r, 2, 10.0, 20.0) == Rect { x: 10.0, y: 20.0, w: 1.0, h: 1.0 }
+}
+
+test "moving and resizing map every point" {
+    let m = line_mark(.Rect, 30.0, 40.0, 10.0, 20.0)
+    assert m.bounds() == Rect { x: 10.0, y: 20.0, w: 20.0, h: 20.0 }
+    let moved = m.moved(5.0, -5.0)
+    assert moved.pts == [Ink { x: 35.0, y: 35.0, t: 0.0 }, Ink { x: 15.0, y: 15.0, t: 0.0 }]
+    assert moved.rgb == m.rgb && moved.tool == m.tool && moved.end == m.end
+
+    // Corners keep their order: the first point is still the bottom right.
+    let big = m.resized(Rect { x: 0.0, y: 0.0, w: 40.0, h: 10.0 })
+    assert big.pts == [Ink { x: 40.0, y: 10.0, t: 0.0 }, Ink { x: 0.0, y: 0.0, t: 0.0 }]
+    assert big.bounds() == Rect { x: 0.0, y: 0.0, w: 40.0, h: 10.0 }
+
+    // A vertical line has no width to stretch: it moves across and stretches down.
+    let tall = line_mark(.Line, 7.0, 0.0, 7.0, 10.0).resized(Rect { x: 20.0, y: 5.0, w: 50.0, h: 30.0 })
+    assert tall.pts == [Ink { x: 20.0, y: 5.0, t: 0.0 }, Ink { x: 20.0, y: 35.0, t: 0.0 }]
+    assert Mark { tool: .Pen, pts: [], rgb: 0, width: 1.0, start: 0.0, end: 1.0 }.resized(Rect { x: 1.0, y: 1.0, w: 2.0, h: 2.0 }).pts.is_empty()
+}
+
+test "colours come out in BT.709 limited range" {
+    assert rgb_to_yuv(0xFF0000) == Yuv { y: 63, u: 102, v: 240 }
+    assert rgb_to_yuv(0xFFFFFF) == Yuv { y: 235, u: 128, v: 128 }
+    assert rgb_to_yuv(0x000000) == Yuv { y: 16, u: 128, v: 128 }
+    assert rgb_to_yuv(0x0000FF) == Yuv { y: 32, u: 240, v: 118 }
+    // The click ripple's blue, worked out by hand in draw.blood.
+    assert rgb_to_yuv(0x007AFF) == Yuv { y: 107, u: 199, v: 69 }
+}
+
+test "a pen stroke plays back as it was drawn" {
+    let pen = Mark { tool: .Pen, pts: [Ink { x: 4.0, y: 8.0, t: 1.0 }, Ink { x: 20.0, y: 8.0, t: 1.5 }, Ink { x: 40.0, y: 8.0, t: 2.0 }], rgb: 0xFFFFFF, width: 2.0, start: 1.0, end: 5.0 }
+    assert pen.shown(0.5) == 0
+    assert pen.shown(1.0) == 1
+    assert pen.shown(1.7) == 2
+    assert pen.shown(5.0) == 3
+    assert pen.shown(5.1) == 0
+    assert line_mark(.Line, 0.0, 0.0, 1.0, 1.0).shown(0.0) == 2
+
+    let f = Frame.new(48, 16)
+    f.mark(pen, 1.7, 0.0, 0.0, 1.0)
+    assert f.y[8 * 48 + 12] == 235 && f.y[8 * 48 + 30] == 0
+    f.mark(pen, 2.0, 0.0, 0.0, 1.0)
+    assert f.y[8 * 48 + 30] == 235
+}
+
+test "a line is painted on its pixels, in its colour, and nowhere else" {
+    let f = Frame.new(64, 32)
+    for i in 0..f.y.len() { f.y[i] = 200 }
+    let before = f.y.clone()
+    let line = line_mark(.Line, 8.0, 16.0, 56.0, 16.0)
+
+    // Not on screen yet, or any more: nothing changes.
+    f.mark(line, -1.0, 0.0, 0.0, 1.0)
+    f.mark(line, 10.5, 0.0, 0.0, 1.0)
+    assert f.y == before && f.u[8 * 32 + 16] == 128
+
+    f.mark(line, 1.0, 0.0, 0.0, 1.0)
+    // 4 wide around y = 16: rows 14 to 17 are solid red, the row either side is untouched.
+    for x in [8u64, 32, 55] {
+        assert f.y[14 * 64 + x] == 63 && f.y[17 * 64 + x] == 63
+        assert f.y[13 * 64 + x] == 200 && f.y[18 * 64 + x] == 200
+    }
+    assert f.u[7 * 32 + 16] == 102 && f.v[7 * 32 + 16] == 240 && f.v[8 * 32 + 16] == 240
+    assert f.v[5 * 32 + 16] == 128 && f.v[10 * 32 + 16] == 128
+    // Round caps: past each end by less than half the width, but not by more.
+    assert f.y[16 * 64 + 6] < 100 && f.y[16 * 64 + 57] < 100
+    assert f.y[16 * 64 + 4] == 200 && f.y[16 * 64 + 59] == 200
+    assert f.y[2 * 64 + 2] == 200 && f.y[30 * 64 + 60] == 200
+}
+
+test "marks follow the export's crop, and joins are no darker than the stroke" {
+    // Zoomed 2x on the source's (8, 8): source (16, 12) lands on output (16, 8), 8 wide.
+    let f = Frame.new(64, 32)
+    f.mark(line_mark(.Line, 8.0, 12.0, 40.0, 12.0), 1.0, 8.0, 8.0, 2.0)
+    assert f.y[5 * 64 + 16] == 63 && f.y[11 * 64 + 16] == 63
+    assert f.y[3 * 64 + 16] == 0 && f.y[13 * 64 + 16] == 0
+
+    // Entirely off the frame, or with the frame inside the shape: nothing to paint, no trap.
+    let off = Frame.new(64, 32)
+    off.mark(line_mark(.Arrow, 500.0, 500.0, 900.0, 700.0), 1.0, 0.0, 0.0, 1.0)
+    off.mark(line_mark(.Arrow, -90.0, -50.0, -10.0, -40.0), 1.0, 0.0, 0.0, 1.0)
+    off.mark(line_mark(.Rect, -100.0, -100.0, 500.0, 500.0), 1.0, 0.0, 0.0, 1.0)
+    assert off.y == Vec.zeroed_u8(64 * 32)
+
+    // Half-covered edge pixels where two segments meet are painted once, not twice.
+    let pen = Mark { tool: .Pen, pts: [Ink { x: 4.0, y: 8.5, t: 0.0 }, Ink { x: 20.0, y: 8.5, t: 0.0 }, Ink { x: 40.0, y: 8.5, t: 0.0 }], rgb: 0xFFFFFF, width: 4.0, start: 0.0, end: 1.0 }
+    let g = Frame.new(48, 16)
+    g.mark(pen, 0.5, 0.0, 0.0, 1.0)
+    assert g.y[6 * 48 + 12] == g.y[6 * 48 + 20] && g.y[6 * 48 + 12] > 0 && g.y[6 * 48 + 12] < 235
+
+    // Odd sizes and every tool: nothing reaches past the planes.
+    let odd = Frame.new(33, 17)
+    for tool in [Tool.Pen, Tool.Line, Tool.Arrow, Tool.Rect, Tool.Ellipse] {
+        odd.mark(line_mark(tool, -5.0, -5.0, 40.0, 20.0), 1.0, 0.0, 0.0, 1.0)
+    }
+    assert odd.y[8 * 33 + 16] != 0
+}

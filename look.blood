@@ -1,0 +1,13 @@
+// What a video looks like beyond the recording itself, customisable in settings.json ("look"):
+// the cursor and clicks (cursor_fx.blood), the background (background.blood), the camera
+// bubble (camera.blood) and keystrokes (keys.blood). Each part lives in its own file.
+namespace vein
+
+@derive(std.Json, Eq, Show)
+pub struct Look {
+    cursor: CursorLook = CursorLook {}
+    background: Backdrop = Backdrop {}
+    camera: CameraLook = CameraLook {}
+    keys: KeysLook = KeysLook {}
+    zoom: ZoomLook = ZoomLook {}
+}

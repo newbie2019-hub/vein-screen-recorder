@@ -1,0 +1,521 @@
+// The main window: a header, the sidebar (Record, Recordings, Presets, Settings) and its pages.
+// The Record page previews what will be recorded (live shots of displays and windows, taken
+// by `capture_mac.m` and uploaded in `run_app`) beside the audio, camera, quality and
+// countdown options. On macOS the window's own buttons sit over the header's left end; on
+// Windows they're in the native title bar above it.
+namespace vein
+
+/// The export presets, in the order the Presets page shows them.
+pub const PRESETS: [str; 4] = ["share", "small", "smooth", "sharp"]
+
+pub fn preset_title(name: str) -> str {
+    if name == "small" { return "Small" }
+    if name == "smooth" { return "Smooth" }
+    if name == "sharp" { return "Sharp" }
+    "Share"
+}
+
+pub fn preset_detail(name: str) -> str {
+    if name == "small" { return "1080p · 30 fps · HEVC · 2 Mbps" }
+    if name == "smooth" { return "1080p · 60 fps · H.264 · 8 Mbps" }
+    if name == "sharp" { return "1440p · 60 fps · HEVC · 10 Mbps" }
+    "1080p · 30 fps · H.264 · 4 Mbps"
+}
+
+fn preset_short(name: str) -> str {
+    if name == "smooth" { return "1080p · 60 fps" }
+    if name == "sharp" { return "1440p · 60 fps" }
+    "1080p · 30 fps"
+}
+
+fn preset_about(name: str) -> str {
+    if name == "small" { return "Half the size, for long recordings. Plays on recent devices." }
+    if name == "smooth" { return "Smooth motion for demos with lots of scrolling." }
+    if name == "sharp" { return "Crisp text on big screens. Larger files." }
+    "Plays everywhere: Slack, email, the web. The default."
+}
+
+fn preset_icon(name: str) -> str {
+    if name == "small" { return "arrow.down.right.and.arrow.up.left" }
+    if name == "smooth" { return "wind" }
+    if name == "sharp" { return "sparkles" }
+    "paperplane"
+}
+
+/// The countdown choices, in seconds.
+pub const COUNTDOWNS: [u32; 4] = [0, 3, 5, 10]
+
+pub fn countdown_label(s: u32) -> str { if s == 0 { "Off" } else { "$s seconds" } }
+
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// "2026-12-24 00.30.24" (a recording's name) as "Dec 24, 2026 · 00:30"; other names as they are.
+pub fn nice_date(name: str) -> str {
+    if name.len() != 19 || name.byte(4) != 45u8 || name.byte(10) != 32u8 { return name.clone() }
+    let m = std.num.parse_u64(name[5..7].clone()) ?? return name.clone()
+    let d = std.num.parse_u64(name[8..10].clone()) ?? return name.clone()
+    if m < 1 || m > 12 { return name.clone() }
+    "${MONTHS[m - 1]} $d, ${name[0..4]} · ${name[11..13]}:${name[14..16]}"
+}
+
+/// The display targets' indices, in list order (the one with the mouse first).
+pub fn display_indices(a: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..a.targets.len() { if !a.targets[i].window { out.push(i) } }
+    out
+}
+
+/// The selected display's target index.
+pub fn chosen_display(a: App) -> Option<u64> {
+    let ds = display_indices(a)
+    if ds.len() == 0 { return .None }
+    .Some(ds[a.display % ds.len()])
+}
+
+fn shot_of(a: App, i: u64) -> Shot { if i < a.shots.len() { a.shots[i] } else { Shot {} } }
+
+pub fn draw_home(a: App, mut v: ui.View<Msg>) {
+    let p = pal()
+    let root = v.style(ui.Style { bg: .Some(p.bg) })
+    v.col("home", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CancelPick)
+        draw_header(a, mut v)
+        rule(mut v, "head-rule", false)
+        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_sidebar(a, mut v)
+            rule(mut v, "side-rule", true)
+            let page = v.style(ui.Style { pad: ui.Insets { left: 30.0, right: 30.0, top: 26.0, bottom: 22.0 } })
+            v.col("page", ui.Box { w: .Fill, h: .Fill, gap: 20.0, style: page }) { mut v =>
+                match a.page {
+                    .Record => draw_record_page(a, mut v)
+                    .Recordings => draw_recordings_page(a, mut v)
+                    .Presets => draw_presets_page(a, mut v)
+                    .Settings => draw_settings_page(a, mut v)
+                }
+            }
+        }
+    }
+}
+
+fn draw_header(a: App, mut v: ui.View<Msg>) {
+    let p = pal()
+    // macOS: as thin as a standard title bar, beside the close/minimise/zoom buttons that sit
+    // over the content's top-left. Windows draws its own title bar above, so this is a toolbar.
+    let mac = !(std.os.target() is .Windows)
+    let h: f32 = if mac { 30.0 } else { 40.0 }
+    let left: f32 = if mac { 78.0 } else { 16.0 }
+    let k: f32 = if mac { 1.0 } else { 1.15 }
+    v.row("header", ui.Box { h: .Fixed { pt: h }, gap: 8.0, align: .Center, pad: ui.Insets { left, right: 8.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+        let logo = v.style(ui.Style {
+            gradient: .Some(ui.Gradient { from: ui.Color.srgb(220, 36, 62, 1.0), to: ui.Color.srgb(128, 14, 32, 1.0), vertical: true })
+            radius: 4.5 * k
+        })
+        v.col("logo", ui.Box { w: .Fixed { pt: 17.0 * k }, h: .Fixed { pt: 17.0 * k }, align: .Center, justify: .Center, style: logo }) { mut v =>
+            say(mut v, "v", "V", 10.5 * k, ui.FACE_BOLD, p.text)
+        }
+        say(mut v, "name", "vein", 13.0 * k, ui.FACE_SEMIBOLD, p.text)
+        let bar = v.style(ui.Style { bg: .Some(p.line) })
+        v.rect("sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 12.0 * k }, style: bar })
+        say(mut v, "tag", "Capture in motion.", 11.5 * k, ui.FACE_REGULAR, p.muted)
+        v.spacer("fill", .Fill, .Fixed { pt: 1.0 })
+        if a.phase is .Recording { say(mut v, "live", "● Recording ${clock(a.elapsed)}", 11.5 * k, ui.FACE_SEMIBOLD, p.red) }
+        let on = a.page is .Settings
+        let gear = v.style(ui.Style { radius: 6.0, bg: .Some(if on { p.tint } else { ui.Color.clear() }), hover_bg: .Some(ui.Color.srgb(255, 255, 255, 0.08)) })
+        v.col("gear", ui.Box { w: .Fixed { pt: 24.0 * k }, h: .Fixed { pt: 22.0 * k }, align: .Center, justify: .Center, style: gear }) { mut v =>
+            v.on_click(.Go { page: .Settings })
+            icon(mut v, "i", "gearshape", 12.0 * k, if on { p.red } else { p.muted })
+        }
+    }
+}
+
+fn nav(a: App, mut v: ui.View<Msg>, key: str, sym: str, label: str, page: Page) {
+    let p = pal()
+    let on = a.page == page
+    let st = if on {
+        v.style(ui.Style {
+            gradient: .Some(ui.Gradient { from: ui.Color.srgb(150, 22, 42, 0.75), to: ui.Color.srgb(90, 14, 28, 0.45) })
+            border_w: 1.0, border: .Some(p.rim), radius: 10.0
+        })
+    } else {
+        v.style(ui.Style { radius: 10.0, hover_bg: .Some(p.hover), animate: true })
+    }
+    v.row(key, ui.Box { h: .Fixed { pt: 40.0 }, gap: 12.0, align: .Center, pad: ui.Insets { left: 12.0, right: 10.0, top: 0.0, bottom: 0.0 }, style: st }) { mut v =>
+        v.on_click(.Go { page })
+        icon(mut v, "i", sym, 16.0, if on { p.text } else { p.muted })
+        say(mut v, "l", label, 14.0, ui.FACE_MEDIUM, if on { p.text } else { ui.Color.srgb(200, 200, 206, 1.0) })
+    }
+}
+
+fn draw_sidebar(a: App, mut v: ui.View<Msg>) {
+    let p = pal()
+    let side = v.style(ui.Style { bg: .Some(p.side), pad: ui.Insets { left: 14.0, right: 14.0, top: 22.0, bottom: 14.0 } })
+    v.stack("side", ui.Box { w: .Fixed { pt: 214.0 }, h: .Fill, style: side }) { mut v =>
+        // The red strands at the bottom: drawn first, behind the menu.
+        v.col("art", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+            v.canvas("waves", ui.Size { w: 186.0, h: 200.0 }) { mut c, _t =>
+                for i in 0..14 {
+                    let f = i.to_f32()
+                    let ink = ui.Color.srgb(226, 36, 62, 0.42 - f * 0.026)
+                    let st = ui.canvas.StrokeStyle { width: 1.3, ink }
+                    c.cubic_bezier(
+                        ui.canvas.Pt.new(-10.0, 200.0 - f * 3.0)
+                        ui.canvas.Pt.new(40.0 + f * 4.0, 150.0 - f * 6.0)
+                        ui.canvas.Pt.new(90.0 - f * 2.0, 120.0 + f * 5.0)
+                        ui.canvas.Pt.new(196.0, 30.0 + f * 7.0)
+                        st
+                    )
+                }
+            }
+        }
+        v.col("menu", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+            v.row("ws", ui.Box { pad: ui.Insets { left: 12.0, right: 0.0, top: 0.0, bottom: 8.0 } }) { mut v =>
+                say(mut v, "t", "WORKSPACE", 11.0, ui.FACE_SEMIBOLD, p.faint)
+            }
+            nav(a, mut v, "n-rec", "record.circle", "Record", .Record)
+            nav(a, mut v, "n-lib", "play.rectangle", "Recordings", .Recordings)
+            nav(a, mut v, "n-pre", "square.stack.3d.up", "Presets", .Presets)
+            nav(a, mut v, "n-set", "gearshape", "Settings", .Settings)
+            v.spacer("fill", .Fill, .Fill)
+            let q = v.style(ui.Style { radius: 8.0, hover_bg: .Some(p.hover), pad: ui.Insets { left: 12.0, right: 10.0, top: 0.0, bottom: 0.0 } })
+            v.row("quit", ui.Box { h: .Fixed { pt: 32.0 }, gap: 10.0, align: .Center, style: q }) { mut v =>
+                v.on_click(.Quit)
+                icon(mut v, "i", "power", 12.0, p.faint)
+                say(mut v, "l", "Quit Vein", 12.5, ui.FACE_MEDIUM, p.faint)
+            }
+        }
+    }
+}
+
+/// A little label over the preview.
+fn chip(mut v: ui.View<Msg>, key: str, sym: str, label: str, more: bool) {
+    let p = pal()
+    let st = v.style(ui.Style { bg: .Some(ui.Color.srgb(12, 12, 14, 0.78)), border_w: 1.0, border: .Some(p.line), radius: 8.0, pad: ui.Insets { left: 9.0, right: 9.0, top: 5.0, bottom: 5.0 } })
+    v.row(key, ui.Box { w: .Hug, gap: 7.0, align: .Center, style: st }) { mut v =>
+        if more { v.on_click(.NextDisplay) }
+        if sym.len() > 0 { icon(mut v, "i", sym, 12.0, p.text) }
+        say(mut v, "l", label, 12.0, ui.FACE_MEDIUM, p.text)
+        if more { icon(mut v, "m", "chevron.up.chevron.down", 9.0, p.muted) }
+    }
+}
+
+priv const PREVIEW_W: f64 = 488.0
+priv const PREVIEW_H: f64 = 300.0
+
+/// The monitor: the selected display's live shot, its name and size; in Area mode with a hint
+/// to drag out the part to record.
+fn draw_monitor(a: App, mut v: ui.View<Msg>) {
+    let p = pal()
+    let d = chosen_display(a)
+    let shot = match d { .Some(i) => shot_of(a, i), .None => Shot {} }
+    let t = match d { .Some(i) => a.targets[i].clone(), .None => Target {} }
+    let (w, h) = fit(if t.pw > 0 { t.pw.to_f64() } else { 16.0 }, if t.ph > 0 { t.ph.to_f64() } else { 10.0 }, PREVIEW_W, PREVIEW_H)
+    let bezel = v.style(ui.Style { bg: .Some(ui.Color.srgb(8, 8, 9, 1.0)), border_w: 2.0, border: .Some(ui.Color.srgb(58, 58, 64, 1.0)), radius: 14.0, pad: ui.Insets.all(7.0), shadow_blur: 24.0, shadow_dy: 10.0, shadow_alpha: 0.5 })
+    v.col("monitor", ui.Box { w: .Fill, align: .Center, gap: 0.0 }) { mut v =>
+        v.col("bezel", ui.Box { w: .Hug, style: bezel }) { mut v =>
+            v.stack("screen", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+                if shot.w > 0 {
+                    let img = v.style(ui.Style { radius: 8.0, clip_children: true })
+                    v.image_styled("shot", ui.Size { w, h }, shot.img, img)
+                } else {
+                    let blank = v.style(ui.Style { bg: .Some(ui.Color.srgb(20, 20, 23, 1.0)), radius: 8.0 })
+                    v.col("blank", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: blank }) { mut v =>
+                        say(mut v, "l", if a.targets.len() == 0 { "Allow Screen Recording for Vein to see a preview" } else { "Loading preview…" }, 13.0, ui.FACE_REGULAR, p.faint)
+                    }
+                }
+                if a.capture is .Area {
+                    v.canvas("area", ui.Size { w, h }) { mut c, _t =>
+                        let x0 = w * 0.22
+                        let y0 = h * 0.22
+                        let x1 = w * 0.78
+                        let y1 = h * 0.78
+                        let st = ui.canvas.StrokeStyle { width: 2.0, ink: p.red, dash_period: 10.0 }
+                        c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), st)
+                        c.line(ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), st)
+                        c.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), st)
+                        c.line(ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0, y0), st)
+                    }
+                }
+                v.col("chips", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, pad: ui.Insets.all(10.0) }) { mut v =>
+                    v.row("top", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                        chip(mut v, "name", "display", if t.name.len() > 0 { clip(t.name, 28) } else { "Display" }, display_indices(a).len() > 1)
+                        if t.pw > 0 { chip(mut v, "size", "", "${t.pw} × ${t.ph}", false) }
+                    }
+                    if a.capture is .Area {
+                        v.row("hint", ui.Box { w: .Fill, justify: .Center }) { mut v =>
+                            chip(mut v, "h", "rectangle.dashed", "Press Start, then drag over the part to record", false)
+                        }
+                    }
+                }
+            }
+        }
+        // The stand.
+        let neck = v.style(ui.Style { gradient: .Some(ui.Gradient { from: ui.Color.srgb(52, 52, 58, 1.0), to: ui.Color.srgb(30, 30, 34, 1.0), vertical: true }) })
+        v.rect("neck", ui.Box { w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 16.0 }, style: neck })
+        let base = v.style(ui.Style { bg: .Some(ui.Color.srgb(50, 50, 56, 1.0)), radius: 3.0 })
+        v.rect("base", ui.Box { w: .Fixed { pt: 170.0 }, h: .Fixed { pt: 6.0 }, style: base })
+    }
+}
+
+/// Window mode: every app window as a card with its shot, icon and name.
+fn draw_windows(a: App, mut v: ui.View<Msg>) {
+    let p = pal()
+    let cols: [ui.GridTrack; 3] = [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]
+    v.scroll("windows", ui.Box { w: .Fill, h: .Fixed { pt: 340.0 } }) { mut v =>
+        let none = true
+        v.grid("grid", ui.Box { w: .Fill, gap: 12.0 }, cols) { mut v =>
+            for i in 0..a.targets.len() {
+                let t = a.targets[i].clone()
+                if !t.window { continue }
+                none = false
+                let on = a.window == i
+                let st = card_style(mut v, on)
+                let cst = v.style(ui.Style { pad: ui.Insets.all(8.0) })
+                v.col("w$i", ui.Box { gap: 8.0, style: st }) { mut v =>
+                    v.on_click(.Pick { i })
+                    v.col("in", ui.Box { gap: 8.0, style: cst }) { mut v =>
+                        let s = shot_of(a, i)
+                        let frame = v.style(ui.Style { bg: .Some(ui.Color.srgb(14, 14, 16, 1.0)), radius: 7.0 })
+                        v.col("pic", ui.Box { w: .Fill, h: .Fixed { pt: 92.0 }, align: .Center, justify: .Center, style: frame }) { mut v =>
+                            if s.w > 0 {
+                                let (w, h) = fit(s.w.to_f64(), s.h.to_f64(), 138.0, 88.0)
+                                let img = v.style(ui.Style { radius: 5.0, clip_children: true })
+                                v.image_styled("img", ui.Size { w, h }, s.img, img)
+                            } else {
+                                icon(mut v, "i", "macwindow", 22.0, p.faint)
+                            }
+                        }
+                        v.row("label", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                            if t.app.len() > 0 && !(std.os.target() is .Windows) {
+                                v.icon("app", t.app, ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { kind: ui.IconKind.File, tint: .Native {} })
+                            }
+                            v.col("words", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                                say(mut v, "n", clip(t.name, 18), 12.0, ui.FACE_SEMIBOLD, p.text)
+                                if t.detail.len() > 0 { say(mut v, "d", clip(t.detail, 22), 11.0, ui.FACE_REGULAR, p.muted) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if none { say(mut v, "none", "No app windows are open on screen.", 13.0, ui.FACE_REGULAR, p.faint) }
+    }
+}
+
+/// An option card on the Record page: a switch, or (`value` set) a choice it steps through.
+fn option(mut v: ui.View<Msg>, key: str, sym: str, title: str, sub: str, on: bool, value: str, msg: Msg) {
+    let p = pal()
+    let st = card_style(mut v, false)
+    v.row(key, ui.Box { h: .Fixed { pt: 60.0 }, gap: 12.0, align: .Center, pad: ui.Insets { left: 16.0, right: 14.0, top: 0.0, bottom: 0.0 }, style: st }) { mut v =>
+        v.on_click(msg)
+        icon(mut v, "i", sym, 17.0, p.text)
+        v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            say(mut v, "t", title, 13.5, ui.FACE_SEMIBOLD, p.text)
+            say(mut v, "s", sub, 11.5, ui.FACE_REGULAR, p.muted)
+        }
+        if value.len() > 0 { icon(mut v, "c", "chevron.up.chevron.down", 11.0, p.muted) } else { pill(mut v, "pill", on, msg) }
+    }
+}
+
+fn mode_card(a: App, mut v: ui.View<Msg>, key: str, sym: str, label: str, mode: Capture) {
+    let p = pal()
+    let on = a.capture == mode
+    let st = card_style(mut v, on)
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: 84.0 }, style: st }) { mut v =>
+        v.on_click(.Mode { mode })
+        v.col("in", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+            icon(mut v, "i", sym, 22.0, if on { p.text } else { p.muted })
+            say(mut v, "l", label, 14.0, ui.FACE_SEMIBOLD, p.text)
+        }
+        if on {
+            v.row("tick", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Start, pad: ui.Insets.all(9.0) }) { mut v =>
+                let dot = v.style(ui.Style { corners: .Circle, bg: .Some(p.red), fade_enter: true })
+                v.col("dot", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: dot }) { mut v =>
+                    icon(mut v, "i", "checkmark", 9.0, p.text)
+                }
+            }
+        }
+    }
+}
+
+fn draw_record_page(a: App, mut v: ui.View<Msg>) {
+    let p = pal()
+    page_title(mut v, "video", "Record your screen", "Capture your screen, audio and camera. Everything stays on this computer.")
+    v.row("main", ui.Box { gap: 20.0, align: .Start }) { mut v =>
+        v.col("left", ui.Box { w: .Fill }) { mut v =>
+            if a.capture is .Window { draw_windows(a, mut v) } else { draw_monitor(a, mut v) }
+        }
+        v.col("options", ui.Box { w: .Fixed { pt: 300.0 }, gap: 10.0 }) { mut v =>
+            let mic = if !a.mic { "Off" } else if a.mic_name.len() > 0 { clip(a.mic_name, 30) } else { "Default microphone" }
+            option(mut v, "o-mic", if a.mic { "mic" } else { "mic.slash" }, "Microphone", mic, a.mic, "", .Mic)
+            option(mut v, "o-sys", if a.system { "speaker.wave.2" } else { "speaker.slash" }, "System audio", if a.system { "Enabled" } else { "Off" }, a.system, "", .System)
+            let cam = a.settings.look.camera.enabled
+            option(mut v, "o-cam", "web.camera", "Camera", if cam { "On" } else { "Off" }, cam, "", .Camera { act: .Toggle })
+            let pr = a.settings.preset
+            option(mut v, "o-q", "slider.horizontal.3", "Quality", "${preset_title(pr)} · ${preset_short(pr)}", false, "x", .NextPreset)
+            option(mut v, "o-cd", "timer", "Countdown", countdown_label(a.settings.countdown), false, "x", .Countdown)
+        }
+    }
+    v.row("modes", ui.Box { gap: 14.0 }) { mut v =>
+        mode_card(a, mut v, "m-screen", "display", "Full screen", .Screen)
+        mode_card(a, mut v, "m-window", "macwindow", "Window", .Window)
+        mode_card(a, mut v, "m-area", "rectangle.dashed", "Area", .Area)
+    }
+    v.col("go", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        let (sym, label) = match a.phase {
+            .Counting => ("xmark.circle", "Starting in ${count_left(a)}… (click to cancel)")
+            .Starting => ("hourglass", "Starting…")
+            .Recording => ("stop.circle", "Stop recording  ${clock(a.elapsed)}")
+            .Stopping => ("hourglass", "Saving…")
+            .Scanning => ("hourglass", "Looking for secrets ${(a.scan.progress() * 100.0).to_u64()}%")
+            .Reviewing => ("eye", "Review the blur…")
+            .Exporting => ("hourglass", "Exporting ${(a.ex.progress() * 100.0).to_u64()}%")
+            .Idle => ("record.circle", "Start recording")
+        }
+        primary(mut v, "start", sym, label, 460.0, .Start)
+        let k = a.settings.hotkeys
+        let line = if a.status.len() > 0 { a.status.clone() } else { "Local recording · No cloud · ${combo_label(k.record)} starts and stops from any app" }
+        say(mut v, "foot", line, 12.0, ui.FACE_REGULAR, p.faint)
+    }
+}
+
+fn draw_recordings_page(a: App, mut v: ui.View<Msg>) {
+    let p = pal()
+    let total: u64 = 0
+    for f in a.files { total += f.bytes }
+    v.row("top", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            say(mut v, "t", "Recordings", 24.0, ui.FACE_SEMIBOLD, p.text)
+            say(mut v, "s", "${a.files.len()} recording${if a.files.len() == 1 { "" } else { "s" }} · ${size_label(total)}", 13.0, ui.FACE_REGULAR, p.muted)
+        }
+        ghost(mut v, "folder", "folder", "Open folder", .ShowFolder)
+        ghost(mut v, "new", "record.circle", "New recording", .Go { page: .Record })
+    }
+    if a.files.len() == 0 {
+        v.col("empty", ui.Box { w: .Fill, h: .Fill, gap: 12.0, align: .Center, justify: .Center }) { mut v =>
+            tile(mut v, "tile", "film", 56.0)
+            say(mut v, "t", "No recordings yet", 17.0, ui.FACE_SEMIBOLD, p.text)
+            say(mut v, "s", "Press ${combo_label(a.settings.hotkeys.record)} from any app, or start one here.", 13.0, ui.FACE_REGULAR, p.muted)
+            primary(mut v, "go", "record.circle", "New recording", 240.0, .Go { page: .Record })
+        }
+        return
+    }
+    let cols: [ui.GridTrack; 3] = [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]
+    v.scroll("files", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.grid("grid", ui.Box { w: .Fill, gap: 18.0 }, cols) { mut v =>
+            for i in 0..a.files.len() {
+                let f = a.files[i].clone()
+                v.col("f$i", ui.Box { gap: 9.0 }) { mut v =>
+                    let st = v.style(ui.Style {
+                        bg: .Some(ui.Color.srgb(14, 14, 16, 1.0)), border_w: 1.0, border: .Some(p.line), hover_border: .Some(p.red)
+                        radius: 11.0, clip_children: true, animate: true
+                    })
+                    v.stack("pic", ui.Box { w: .Fill, h: .Fixed { pt: 146.0 }, style: st }) { mut v =>
+                        v.on_click(.Open { i, reveal: false })
+                        v.col("img", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            if f.tw > 0 {
+                                let (w, h) = fit(f.tw.to_f64(), f.th.to_f64(), 262.0, 146.0)
+                                v.image("img", ui.Size { w, h }, f.thumb)
+                            } else {
+                                icon(mut v, "i", "film", 26.0, p.faint)
+                            }
+                        }
+                        if f.secs > 0.0 {
+                            v.col("badge", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.all(9.0) }) { mut v =>
+                                let b = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 0.62)), radius: 6.0, pad: ui.Insets { left: 7.0, right: 8.0, top: 3.0, bottom: 3.0 } })
+                                v.row("b", ui.Box { w: .Hug, gap: 5.0, align: .Center, style: b }) { mut v =>
+                                    icon(mut v, "i", "play.fill", 8.0, p.text)
+                                    say(mut v, "t", clock(f.secs), 11.5, ui.FACE_SEMIBOLD, p.text)
+                                }
+                            }
+                        }
+                    }
+                    v.row("meta", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                            say(mut v, "n", nice_date(f.name), 13.5, ui.FACE_MEDIUM, p.text)
+                            say(mut v, "s", size_label(f.bytes), 12.0, ui.FACE_REGULAR, p.muted)
+                        }
+                        tool(mut v, "show", "folder", false, .Open { i, reveal: true })
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_presets_page(a: App, mut v: ui.View<Msg>) {
+    let p = pal()
+    page_title(mut v, "square.stack.3d.up", "Presets", "How recordings are exported. The one you pick is used from the next export.")
+    let cols: [ui.GridTrack; 2] = [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]
+    v.grid("grid", ui.Box { w: .Fill, gap: 14.0 }, cols) { mut v =>
+        for i in 0..PRESETS.len() {
+            let name = PRESETS[i]
+            let on = a.settings.preset == name
+            let st = card_style(mut v, on)
+            v.stack("p$i", ui.Box { style: st }) { mut v =>
+                v.on_click(.UsePreset { i })
+                v.row("in", ui.Box { gap: 14.0, align: .Center, pad: ui.Insets.all(18.0) }) { mut v =>
+                    tile(mut v, "tile", preset_icon(name), 42.0)
+                    v.col("words", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                        say(mut v, "t", preset_title(name), 15.0, ui.FACE_SEMIBOLD, p.text)
+                        say(mut v, "d", preset_detail(name), 12.0, ui.FACE_MEDIUM, p.muted)
+                        say(mut v, "a", preset_about(name), 12.0, ui.FACE_REGULAR, p.faint)
+                    }
+                }
+                if on {
+                    v.row("tick", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Start, pad: ui.Insets.all(10.0) }) { mut v =>
+                        let dot = v.style(ui.Style { corners: .Circle, bg: .Some(p.red) })
+                        v.col("dot", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: dot }) { mut v =>
+                            icon(mut v, "i", "checkmark", 9.0, p.text)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn subnav(a: App, mut v: ui.View<Msg>, key: str, sym: str, label: str, tab: Tab) {
+    let p = pal()
+    let on = a.tab == tab
+    let st = v.style(ui.Style {
+        bg: .Some(if on { p.red } else { ui.Color.clear() }), hover_bg: .Some(if on { p.red } else { p.hover })
+        radius: 8.0, pad: ui.Insets { left: 12.0, right: 13.0, top: 0.0, bottom: 0.0 }, animate: true
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fill, gap: 7.0, align: .Center, style: st }) { mut v =>
+        v.on_click(.SetTab { tab })
+        icon(mut v, "i", sym, 12.0, if on { p.text } else { p.muted })
+        say(mut v, "l", label, 12.5, ui.FACE_MEDIUM, if on { p.text } else { ui.Color.srgb(200, 200, 206, 1.0) })
+    }
+}
+
+fn draw_settings_page(a: App, mut v: ui.View<Msg>) {
+    let p = pal()
+    page_title(mut v, "gearshape", "Settings", "Make Vein fit the way you record.")
+    let st = v.style(ui.Style { bg: .Some(p.card), border_w: 1.0, border: .Some(p.line), radius: 11.0, pad: ui.Insets.all(4.0) })
+    v.row("tabs", ui.Box { w: .Hug, h: .Fixed { pt: 40.0 }, gap: 2.0, style: st }) { mut v =>
+        subnav(a, mut v, "t-gen", "slider.horizontal.3", "General", .General)
+        subnav(a, mut v, "t-rec", "video", "Recording", .Recording)
+        subnav(a, mut v, "t-aud", "speaker.wave.2", "Audio", .Audio)
+        subnav(a, mut v, "t-cam", "web.camera", "Camera", .Camera)
+        subnav(a, mut v, "t-out", "square.and.arrow.up", "Output", .Output)
+        subnav(a, mut v, "t-key", "keyboard", "Shortcuts", .Shortcuts)
+        subnav(a, mut v, "t-look", "paintpalette", "Appearance", .Appearance)
+    }
+    let head = v.style(ui.Style { color: .Some(p.faint), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    v.scroll("content", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+        draw_settings(a, mut v, head, muted)
+        if a.status.len() > 0 { say(mut v, "status", a.status, 12.0, ui.FACE_REGULAR, p.muted) }
+    }
+}
+
+test "recording names read as dates" {
+    assert nice_date("2026-12-24 00.30.24") == "Dec 24, 2026 · 00:30"
+    assert nice_date("my demo") == "my demo"
+    assert nice_date("2026-13-24 00.30.24") == "2026-13-24 00.30.24"
+}
+
+test "countdowns read in seconds" {
+    assert countdown_label(0) == "Off"
+    assert countdown_label(5) == "5 seconds"
+}

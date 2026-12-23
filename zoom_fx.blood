@@ -1,0 +1,697 @@
+// How a zoom looks at export. A zoom span (timeline.blood) either zooms the whole frame in on
+// the mouse ("Full"), or leaves the frame as it is and puts a magnifier over it: a round or
+// square lens that follows the mouse and shows what's under it enlarged, read from the
+// recording at full size so it stays sharp, with the blurs, drawings and cursor inside it as
+// they are outside. Like the cursor effects, a frame is worked out from its time alone.
+namespace vein
+
+/// How a zoom is shown: the whole frame zooms in, or a round or a square lens magnifies what's
+/// round the mouse.
+@derive(std.Json, Copy, Eq, Show)
+pub enum ZoomStyle { Full, Circle, Square }
+
+/// How zooms look, in settings.json under "look" / "zoom".
+@derive(std.Json, Eq, Show)
+pub struct ZoomLook {
+    /// "Full", "Circle" or "Square".
+    style: ZoomStyle = .Full
+    /// The lens's width as a fraction of the video's height.
+    size: f64 = 0.4
+    /// How many times bigger a zoom makes things. A lens magnifies by exactly this; a Full
+    /// zoom recorded with the hotkey (half the screen) does too, and one resized by hand in
+    /// events.json keeps its proportion to that.
+    amount: f64 = 2.0
+    /// The lens's rim: its colour ("#RRGGBB") and its width in screen points (0: no rim).
+    border: str = "#FFFFFF"
+    border_width: f64 = 3.0
+    /// The Square lens's corner radius, as a fraction of its width (0.5 would be a circle).
+    radius: f64 = 0.16
+    /// The shadow round the lens, in screen points: how far it spreads (`size`), how dark it
+    /// is (`opacity`, 0 for none) and its shift (`x`, `y`).
+    shadow: Shadow = Shadow { size: 36.0, opacity: 0.5, x: 0.0, y: 6.0 }
+}
+
+/// The Settings page's styles, lens sizes (small, medium, large) and amounts.
+priv const ZOOM_STYLES: [ZoomStyle; 3] = [ZoomStyle.Full, ZoomStyle.Circle, ZoomStyle.Square]
+pub const LENS_SIZES: [f64; 3] = [0.28, 0.4, 0.55]
+pub const ZOOM_AMOUNTS: [f64; 3] = [1.5, 2.0, 3.0]
+
+/// What the zoom hotkey records: half the screen, which is 2x.
+priv const AS_RECORDED: f64 = 2.0
+/// Seconds the lens takes to open when a zoom starts, and to close when it ends.
+pub const LENS_EASE: f64 = 0.25
+/// The lens opens from this much of its size.
+priv const LENS_FROM: f64 = 0.6
+/// The gap kept between the lens and the frame's edges, as a fraction of the frame's height.
+priv const LENS_GAP: f64 = 0.02
+/// The mouse is never further from the middle of the lens than this much of the way to its
+/// edge, so the cursor is all there at an edge of the screen and no corner of the lens hides it.
+priv const LENS_REACH: f64 = 0.75
+/// Steps each side of now the lens's place is averaged over.
+priv const LENS_TAPS: f64 = 8.0
+
+/// `x` kept between `lo` and `hi`, or half way when there's no room between them.
+fn lens_keep(x: f64, lo: f64, hi: f64) -> f64 {
+    if lo > hi { (lo + hi) / 2.0 } else { std.f64.clamp(x, lo, hi) }
+}
+
+/// The entry of `of` nearest `x`, for the Settings page's choices.
+fn nearest_choice(of: [f64], x: f64) -> u64 {
+    let best: u64 = 0
+    for i in 0..of.len() {
+        if std.f64.abs(of[i] - x) < std.f64.abs(of[best] - x) { best = i }
+    }
+    best
+}
+
+fn ZoomLook.magnify(z: ZoomLook) -> f64 {
+    std.f64.clamp(z.amount, 1.0, 8.0)
+}
+
+/// A Full zoom's span with `amount` applied: the same centre, its size scaled from the 2x it
+/// was recorded at. At 2 it's the span as it is.
+pub fn ZoomLook.sized(z: ZoomLook, s: Span) -> Span {
+    let k = AS_RECORDED / z.magnify()
+    if k == 1.0 { return s }
+    Span { start: s.start, end: s.end, at: Rect { x: s.at.x + s.at.w * (1.0 - k) / 2.0, y: s.at.y + s.at.h * (1.0 - k) / 2.0, w: s.at.w * k, h: s.at.h * k } }
+}
+
+/// The lens's width in pixels on a `fw`x`fh` frame: `size` of its height, a whole even number
+/// and never wider than the frame.
+pub fn ZoomLook.side(z: ZoomLook, fw: u64, fh: u64) -> u64 {
+    let want = even(std.f64.clamp(z.size, 0.05, 1.0) * fh.to_f64()).to_u64()
+    std.num.max(std.num.min(want, std.num.min(fw, fh) & ~1), 2)
+}
+
+/// One frame's lens: where it is on the frame and which part of the recording is in it.
+@derive(Eq, Show)
+pub struct LensAt {
+    /// The lens's centre on the frame, half its width (it grows as it opens) and its corner
+    /// radius (the same as `half` for a circle), in frame pixels.
+    x: f64
+    y: f64
+    half: f64
+    round: f64
+    /// How solid it is, 0 to 1.
+    alpha: f64
+    /// The square of the recording the glass is made from, in source pixels (its corner and
+    /// width), and the glass's width in pixels.
+    sx: i32
+    sy: i32
+    side: i32
+    glass: u64
+    /// Frame pixel (i, j) shows glass pixel (i + dx, j + dy).
+    dx: i64
+    dy: i64
+}
+
+/// The glass for a lens `d` pixels wide on a frame with `k` pixels per source pixel: the
+/// width of the square of the recording it's made from, and its own width in pixels. The
+/// decoder crops on even pixels and the lens reads the glass a whole number of pixels along,
+/// so the glass is a few pixels more than the lens shows, and neither ever leaves a gap.
+fn ZoomLook.glass(z: ZoomLook, d: u64, k: f64, sw: f64, sh: f64) -> (i32, u64) {
+    let q = k * z.magnify()
+    let spare = 2 + std.f64.ceil(1.0 / q).to_i64().to_i32()
+    let side = std.num.max(std.num.min(even(std.f64.ceil(d.to_f64() / q) + 1.0) + 2 * spare, even(std.f64.min(sw, sh))), 2)
+    (side, std.num.max(even(side.to_f64() * q + 1.0).to_u64(), 2))
+}
+
+/// How far open the lens is at `t`, 0 to 1: it opens over the zoom's first `LENS_EASE`
+/// seconds and closes over its last.
+pub fn lens_open(z: Span, t: f64) -> f64 {
+    std.f64.clamp(std.f64.min(t - z.start, z.end - t) / LENS_EASE, 0.0, 1.0)
+}
+
+/// The lens for a mouse at `c` (source pixels, already smoothed) when it's `open` (0 to 1):
+/// `d` pixels wide on an `fw`x`fh` frame of an `sw`x`sh` recording.
+///
+/// The lens is centred on the mouse and shows the recording centred on the mouse, so the
+/// cursor is in its middle. Near an edge of the frame the lens stops short of it and goes on
+/// looking at the mouse; nearer still, where it would look past the recording's edge, the view
+/// stops there and the cursor moves off-centre inside the lens instead. That goes on for
+/// `LENS_REACH` of the way to the lens's edge; from there the view follows the mouse again,
+/// past the edge of the recording, which shows dark.
+pub fn ZoomLook.aim(z: ZoomLook, c: Point, open: f64, d: u64, fw: f64, fh: f64, sw: f64, sh: f64) -> LensAt {
+    let full = d.to_f64() / 2.0
+    let k = fw / sw
+    let (side, glass) = z.glass(d, k, sw, sh)
+    // Glass pixels per source pixel, and how far the lens sees from its middle.
+    let q = glass.to_f64() / side.to_f64()
+    let r = full / q
+    let gap = LENS_GAP * fh
+    let x = lens_keep(c.x * k, full + gap, fw - full - gap)
+    let y = lens_keep(c.y * k, full + gap, fh - full - gap)
+    // The source point in the middle of the lens.
+    let mx = lens_keep(c.x, r, sw - r)
+    let my = lens_keep(c.y, r, sh - r)
+    let reach = LENS_REACH * r
+    if z.style is .Circle {
+        let far = std.f64.max(std.f64.hypot(c.x - mx, c.y - my), reach)
+        mx = c.x - (c.x - mx) * reach / far
+        my = c.y - (c.y - my) * reach / far
+    } else {
+        mx = c.x - std.f64.clamp(c.x - mx, -reach, reach)
+        my = c.y - std.f64.clamp(c.y - my, -reach, reach)
+    }
+    // The nearest even square inside the recording to the one centred there.
+    let sx = even(lens_keep(mx - side.to_f64() / 2.0 + 1.0, 0.0, sw - side.to_f64()))
+    let sy = even(lens_keep(my - side.to_f64() / 2.0 + 1.0, 0.0, sh - side.to_f64()))
+    let grow = LENS_FROM + (1.0 - LENS_FROM) * ease_out(open)
+    LensAt {
+        x, y
+        half: full * grow
+        round: if z.style is .Circle { full * grow } else { std.f64.clamp(z.radius, 0.0, 0.5) * d.to_f64() * grow }
+        alpha: ease(open)
+        sx, sy, side, glass
+        dx: std.f64.round((mx - sx.to_f64()) * q - x).to_i64()
+        dy: std.f64.round((my - sy.to_f64()) * q - y).to_i64()
+    }
+}
+
+/// Where the lens of zoom `s` looks at `t`, in source pixels: the mouse's path averaged over
+/// `FOLLOW` seconds, as a Full zoom's is, but with `t` in the middle of them instead of at the
+/// end and weighted toward it. The lens sees a small part of the screen and its rim is a sharp
+/// edge: trailing the mouse it would lose a quick one, and following every sample it would
+/// shake. This way it sets off a moment before the mouse does, arrives a moment after, and in
+/// between is right on it. With no cursor samples it's the middle of the zoom's rectangle.
+pub fn lens_focus(tl: Timeline, s: Span, t: f64) -> Point {
+    if tl.cursor.len() == 0 { return Point { x: s.at.x + s.at.w / 2.0, y: s.at.y + s.at.h / 2.0 } }
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let total: f64 = 0.0
+    let o = 1.0 - LENS_TAPS
+    while o < LENS_TAPS {
+        let weight = 1.0 - std.f64.abs(o) / LENS_TAPS
+        let p = path_at(tl.cursor, t + FOLLOW / 2.0 * o / LENS_TAPS)
+        x += p.x * weight
+        y += p.y * weight
+        total += weight
+        o += 1.0
+    }
+    Point { x: x / total, y: y / total }
+}
+
+/// How far (x, y) is outside a rounded square centred on (0, 0), `half` wide each way with
+/// corners of radius `round`: negative inside it. With `round` the same as `half` it's a circle.
+fn lens_edge(x: f64, y: f64, half: f64, round: f64) -> f64 {
+    let qx = std.f64.abs(x) - half + round
+    let qy = std.f64.abs(y) - half + round
+    let ox = std.f64.max(qx, 0.0)
+    let oy = std.f64.max(qy, 0.0)
+    std.f64.sqrt(ox * ox + oy * oy) + std.f64.min(std.f64.max(qx, qy), 0.0) - round
+}
+
+/// The lens on one plane, in that plane's pixels: where it is, its rim's width, its shadow
+/// (how dark, how far it fades and its shift) and the shift into the glass.
+struct Pane { x: f64, y: f64, half: f64, round: f64, rim: f64, alpha: f64, shade: f64, soft: f64, ox: f64, oy: f64, dx: i64, dy: i64 }
+
+/// The same lens on a plane half the size.
+fn Pane.halved(g: Pane) -> Pane {
+    Pane {
+        x: g.x / 2.0, y: g.y / 2.0, half: g.half / 2.0, round: g.round / 2.0, rim: g.rim / 2.0, alpha: g.alpha
+        shade: g.shade, soft: g.soft / 2.0, ox: g.ox / 2.0, oy: g.oy / 2.0
+        dx: std.f64.floor(g.dx.to_f64() / 2.0).to_i64(), dy: std.f64.floor(g.dy.to_f64() / 2.0).to_i64()
+    }
+}
+
+/// Draws the lens on one `w`-wide plane: the shadow round it, the `n`-wide `glass` inside it
+/// (`dark` where the lens looks past the glass's edge) and the rim in `ink`. Every pixel is
+/// covered by how far its centre is from the lens's edge, so the edge is smooth wherever the
+/// lens is and whatever size it has opened to.
+fn pane_on(mut p: Vec<u8>, w: u64, glass: [u8], n: u64, g: Pane, ink: u8, dark: u8) {
+    if w == 0 || n == 0 { return }
+    let h = p.len() / w
+    let reach = g.half + 1.0 + (if g.shade > 0.0 { g.soft + std.f64.max(std.f64.abs(g.ox), std.f64.abs(g.oy)) } else { 0.0 })
+    let side = n.to_i64()
+    for py in px(g.y - reach, h)..px(g.y + reach + 1.0, h) {
+        for qx in px(g.x - reach, w)..px(g.x + reach + 1.0, w) {
+            let x = qx.to_f64() + 0.5 - g.x
+            let y = py.to_f64() + 0.5 - g.y
+            let d = lens_edge(x, y, g.half, g.round)
+            let cover = std.f64.clamp(0.5 - d, 0.0, 1.0)
+            let at = py * w + qx
+            if cover < 1.0 && g.shade > 0.0 {
+                // A blurred edge, half strength where the lens's own (shifted) edge is.
+                let s = 1.0 - ease((lens_edge(x - g.ox, y - g.oy, g.half, g.round) + g.soft) / (2.0 * g.soft))
+                if s > 0.0 { p[at] = mix(p[at], dark, s * g.shade * g.alpha) }
+            }
+            if cover <= 0.0 { continue }
+            let i = qx.to_i64() + g.dx
+            let j = py.to_i64() + g.dy
+            let seen = if i >= 0 && j >= 0 && i < side && j < side { glass[(j * side + i).to_u64()] } else { dark }
+            // The rim is the band just inside the edge.
+            let rim = cover - std.f64.clamp(0.5 - d - g.rim, 0.0, 1.0)
+            p[at] = mix(p[at], mix(seen, ink, rim / cover), cover * g.alpha)
+        }
+    }
+}
+
+/// Puts a lens on the frame at `at`: its shadow, then `glass` (what it shows, a square a
+/// little wider than the open lens) cut to its shape, then its rim. `unit` is frame pixels per
+/// screen point, for the rim and the shadow.
+pub fn Frame.lens(mut f: Frame, glass: Frame, at: LensAt, look: ZoomLook, unit: f64) {
+    if at.alpha <= 0.0 || at.half <= 0.0 { return }
+    let ink = rgb_to_yuv(hex_rgb(look.border, 0xFFFFFF))
+    let s = look.shadow
+    let g = Pane {
+        x: at.x, y: at.y, half: at.half, round: at.round, rim: std.f64.max(look.border_width, 0.0) * unit, alpha: at.alpha
+        shade: std.f64.clamp(s.opacity, 0.0, 1.0), soft: std.f64.max(s.size * unit, 1.0), ox: s.x * unit, oy: s.y * unit
+        dx: at.dx, dy: at.dy
+    }
+    pane_on(mut f.y, f.w, glass.y, glass.w, g, ink.y, 16)
+    let c = g.halved()
+    pane_on(mut f.u, f.w / 2, glass.u, glass.w / 2, c, ink.u, 128)
+    pane_on(mut f.v, f.w / 2, glass.v, glass.w / 2, c, ink.v, 128)
+}
+
+/// The lens for one export: its look, the zooms it shows and its glass. With no zooms (a Full
+/// look, or nothing zoomed) it draws nothing.
+pub struct Lens {
+    look: ZoomLook = ZoomLook {}
+    spans: Vec<Span> = []
+    /// The lens's width on the frame, in pixels.
+    wide: u64 = 0
+    /// What the lens shows, before it's cut to shape: a square of the recording, enlarged.
+    glass: Frame = Frame.new(0, 0)
+    /// The recording's size.
+    sw: f64 = 0.0
+    sh: f64 = 0.0
+}
+
+/// Gets the zooms of `tl` ready for an export onto an `fw`x`fh` frame from an `sw`x`sh`
+/// recording. Full zooms stay in the timeline, which crops the frame to them, sized by
+/// `amount`. For a lens the frame isn't cropped: the zooms move out of the timeline into the
+/// `Lens` that's returned.
+pub fn ZoomLook.prepare(z: ZoomLook, mut tl: Timeline, fw: u64, fh: u64, sw: u32, sh: u32) -> Lens {
+    if z.style is .Full {
+        for s in mut tl.zooms { s = z.sized(s) }
+        return Lens {}
+    }
+    let wide = z.side(fw, fh)
+    let (_, n) = z.glass(wide, fw.to_f64() / sw.to_f64(), sw.to_f64(), sh.to_f64())
+    Lens { look: z.clone(), spans: std.mem.take(mut tl.zooms), wide, glass: Frame.new(n, n), sw: sw.to_f64(), sh: sh.to_f64() }
+}
+
+/// Draws the lens over the finished frame `f` at `t`, if a zoom is on then. The glass is the
+/// recording's own pixels round the mouse, enlarged by the decoder, with everything the frame
+/// has painted the same way inside it: blurs (a secret stays hidden when magnified), drawings,
+/// then the cursor and its clicks. `ci` is the last cursor sample at or before `t`.
+pub fn Lens.draw(mut l: Lens, mut f: Frame, tl: Timeline, o: ExportOpts, ci: u64, t: f64, poly: [Point]) needs { Media } fails { Failed } {
+    let z = (for s in l.spans { if s.active(t) { break Option.Some(s) } } else { Option.None }) ?? return
+    let open = lens_open(z, t)
+    if open <= 0.0 { return }
+    let at = l.look.aim(lens_focus(tl, z, t), open, l.wide, f.w.to_f64(), f.h.to_f64(), l.sw, l.sh)
+    let n = at.glass
+    // ponytail: the decoder's one scaler is pointed at the glass and back on every zoomed
+    // frame, which sets its filters up twice a frame; give media.c a second scaler for the
+    // lens if zoomed exports get slow.
+    Media.content(n.to_u32(), n.to_u32())
+    let got = Media.scale(at.sx, at.sy, at.side, at.side, mut l.glass.y, mut l.glass.u, mut l.glass.v)
+    Media.content(f.w.to_u32(), f.h.to_u32())
+    if got < 0i32 { fail Failed { why: "can't magnify the recording at ${t}s" } }
+    // Source pixels -> glass pixels.
+    let q = n.to_f64() / at.side.to_f64()
+    let ox = at.sx.to_f64()
+    let oy = at.sy.to_f64()
+    for b in tl.blurs {
+        if b.active(t) { l.glass.blur(Rect { x: (b.at.x - ox) * q, y: (b.at.y - oy) * q, w: b.at.w * q, h: b.at.h * q }) }
+    }
+    for m in tl.marks { l.glass.mark(m, t, ox, oy, q) }
+    if tl.cursor.len() > 0 { l.glass.pointer(o.look.cursor, tl.cursor, ci, t, poly, ox, oy, q, o.cursor * tl.scale * q) }
+    f.lens(l.glass, at, l.look, tl.scale * f.w.to_f64() / l.sw)
+}
+
+// The Settings page.
+
+/// What the Settings page's zoom controls ask for: the `i`th style, lens size or amount.
+@derive(Copy, Eq, Show)
+pub enum ZoomEdit { Style { i: u64 }, Size { i: u64 }, Amount { i: u64 } }
+
+fn ZoomLook.style_index(z: ZoomLook) -> u64 {
+    match z.style {
+        .Full => 0
+        .Circle => 1
+        .Square => 2
+    }
+}
+
+/// Where a zoom shows on the recording at time t, in recording pixels: the part of the screen a
+/// Full zoom fills the video with, or the square a lens covers. For the outline drawn while recording.
+pub fn ZoomLook.outline(z: ZoomLook, tl: Timeline, s: Span, t: f64) -> Rect {
+    if z.style is .Full { return zoom_target(tl, z.sized(s), t) }
+    let d = z.side(tl.width.to_u64(), tl.height.to_u64())
+    let at = z.aim(lens_focus(tl, s, t), 1.0, d, tl.width, tl.height, tl.width, tl.height)
+    Rect { x: at.x - at.half, y: at.y - at.half, w: 2.0 * at.half, h: 2.0 * at.half }
+}
+
+/// The Settings page's zoom section.
+pub fn draw_zoom_settings(a: App, mut v: ui.View<Msg>, head: ui.StyleId, muted: ui.StyleId) {
+    let z = a.settings.look.zoom
+    section(mut v, "s-zoom", "plus.magnifyingglass", "Zoom", "Hold ${combo_label(a.settings.hotkeys.zoom)} while recording to zoom on the mouse, or tap it to stay zoomed.") { mut v =>
+        let styles: Vec<str> = ["Full screen", "Circle", "Square"]
+        row_segments(mut v, "zoom-style", "Style", "Zoom the whole video in, or put a magnifier over it", styles, z.style_index()) { i => Msg.ZoomOption { edit: .Style { i } } }
+        // Only a lens has a size.
+        if !(z.style is .Full) {
+            let sizes: Vec<str> = ["Small", "Medium", "Large"]
+            row_segments(mut v, "zoom-size", "Lens size", "Border, corners and shadow are in settings.json", sizes, nearest_choice(LENS_SIZES, z.size)) { i => Msg.ZoomOption { edit: .Size { i } } }
+        }
+        let amounts: Vec<str> = ["1.5×", "2×", "3×"]
+        row_segments(mut v, "zoom-amount", "Magnify", "How much bigger things are in a zoom", amounts, nearest_choice(ZOOM_AMOUNTS, z.amount)) { i => Msg.ZoomOption { edit: .Amount { i } } }
+    }
+}
+
+/// Applies one of the Settings page's zoom controls and saves the settings.
+pub fn zoom_option(mut a: App, edit: ZoomEdit) needs { std.sys.Fs, std.sys.Env } {
+    // Start from the file: the rest of the zoom's look is edited there by hand, and a file
+    // that can't be read is left for its owner to mend, not written over.
+    let (s, why) = load_settings()
+    if why.len() > 0 {
+        a.status = why
+        return
+    }
+    if s.hotkeys != a.settings.hotkeys { a.rekey = true }
+    a.settings = s
+    match edit {
+        .Style { i } => a.settings.look.zoom.style = ZOOM_STYLES[std.num.min(i, ZOOM_STYLES.len() - 1)]
+        .Size { i } => a.settings.look.zoom.size = LENS_SIZES[std.num.min(i, LENS_SIZES.len() - 1)]
+        .Amount { i } => a.settings.look.zoom.amount = ZOOM_AMOUNTS[std.num.min(i, ZOOM_AMOUNTS.len() - 1)]
+    }
+    save_settings(a.settings) catch { std.sys.IoError { path, .. } => a.status = "can't write $path" }
+}
+
+/// The default lens on a 1920x1248 frame of a 2940x1912 recording, fully open, for a mouse at
+/// (x, y) source pixels.
+priv fn lens_aimed(style: ZoomStyle, x: f64, y: f64) -> LensAt {
+    let look = ZoomLook { style }
+    look.aim(Point { x, y }, 1.0, look.side(1920, 1248), 1920.0, 1248.0, 2940.0, 1912.0)
+}
+
+/// Where a source point lands on the frame through the lens `at`.
+priv fn lens_through(at: LensAt, x: f64, y: f64) -> Point {
+    let q = at.glass.to_f64() / at.side.to_f64()
+    Point { x: (x - at.sx.to_f64()) * q - at.dx.to_f64(), y: (y - at.sy.to_f64()) * q - at.dy.to_f64() }
+}
+
+/// A mid-grey 200x200 frame with a lens on it at (`x`, 100), 100 wide: its glass is 200 in
+/// luma and 90 in U.
+priv fn lensed(look: ZoomLook, x: f64, round: f64, alpha: f64) -> Frame {
+    let f = Frame.new(200, 200)
+    for value in mut f.y { value = 128 }
+    let glass = Frame.new(100, 100)
+    for value in mut glass.y { value = 200 }
+    for value in mut glass.u { value = 90 }
+    f.lens(glass, LensAt { x, y: 100.0, half: 50.0, round, alpha, sx: 0, sy: 0, side: 50, glass: 100, dx: std.f64.round(50.0 - x).to_i64(), dy: -50 }, look, 1.0)
+    f
+}
+
+/// A look with no rim and no shadow: only the glass.
+priv fn lens_bare(style: ZoomStyle) -> ZoomLook {
+    ZoomLook { style, border_width: 0.0, shadow: Shadow { opacity: 0.0 } }
+}
+
+/// How many luma pixels of a `lensed` frame aren't its mid-grey.
+priv fn lens_painted(f: Frame) -> u64 {
+    let n: u64 = 0
+    for value in f.y { if value != 128 { n += 1 } }
+    n
+}
+
+test "the lens is a share of the video's height, centred on the mouse, magnifying by the amount" {
+    let look = ZoomLook { style: .Circle }
+    assert look.side(1920, 1248) == 498 && ZoomLook { size: 0.28 }.side(1920, 1248) == 348
+    // Never wider than the frame, never nothing, always even.
+    assert ZoomLook { size: 5.0 }.side(600, 1248) == 600 && ZoomLook { size: 0.0 }.side(1920, 1248) == 62 && ZoomLook { size: 0.4 }.side(2, 2) == 2
+    let at = lens_aimed(.Circle, 1470.0, 956.0)
+    assert std.f64.abs(at.x - 960.0) < 0.001 && std.f64.abs(at.y - 624.33) < 0.01 && at.half == 249.0 && at.round == 249.0 && at.alpha == 1.0
+    // The glass is 388 source pixels round the mouse as 506: 1.997x what the frame shows them
+    // at. The lens shows the middle 498 of those, a few to spare each side.
+    assert at.side == 388 && at.glass == 506 && at.sx == 1276 && at.sy == 762
+    let times = (at.glass.to_f64() / at.side.to_f64()) / (1920.0 / 2940.0)
+    assert times > 1.99 && times < 2.02
+    // The middle of the lens shows the mouse, to the nearest pixel.
+    assert at.dx == -707 && at.dy == -371
+    let m = lens_through(at, 1470.0, 956.0)
+    assert std.f64.abs(m.x - at.x) <= 0.5 && std.f64.abs(m.y - at.y) <= 0.5
+    // More magnification is a smaller square of the recording in the same lens.
+    let close = ZoomLook { style: .Circle, amount: 3.0 }.aim(Point { x: 1470.0, y: 956.0 }, 1.0, 498, 1920.0, 1248.0, 2940.0, 1912.0)
+    assert close.side == 262 && close.glass == 514 && close.half == 249.0
+    // A square lens has the same place and its own corner radius.
+    let sq = lens_aimed(.Square, 1470.0, 956.0)
+    assert sq.x == at.x && sq.half == at.half && sq.side == at.side && std.f64.abs(sq.round - 0.16 * 498.0) < 0.001
+}
+
+test "at the edges the lens stays on the frame, reads inside the recording and keeps the mouse in view" {
+    for style in [ZoomStyle.Circle, ZoomStyle.Square] {
+        let last = lens_aimed(style, 0.0, 0.0)
+        let x: f64 = 0.0
+        while x <= 2940.0 {
+            let y: f64 = 0.0
+            while y <= 1912.0 {
+                let at = lens_aimed(style, x, y)
+                // The whole lens is on the frame, a small gap from its edges.
+                assert at.x - at.half >= 24.0 && at.x + at.half <= 1896.0 && at.y - at.half >= 24.0 && at.y + at.half <= 1224.0
+                // The decoder is asked for an even square inside the recording.
+                assert at.sx >= 0 && at.sy >= 0 && at.sx + at.side <= 2940 && at.sy + at.side <= 1912 && at.sx % 2 == 0 && at.sy % 2 == 0
+                // The mouse is well inside the lens, whatever its shape.
+                let m = lens_through(at, x, y)
+                let off = std.f64.hypot(m.x - at.x, m.y - at.y)
+                if style is .Circle { assert off <= LENS_REACH * at.half + 1.0 } else { assert std.f64.abs(m.x - at.x) <= LENS_REACH * at.half + 1.0 && std.f64.abs(m.y - at.y) <= LENS_REACH * at.half + 1.0 }
+                // With the mouse in its middle, all the lens shows (the pixels its edge touches
+                // too) is on the glass.
+                let lo = std.f64.min(at.x - at.half - 1.0 + at.dx.to_f64(), at.y - at.half - 1.0 + at.dy.to_f64())
+                let hi = std.f64.max(at.x + at.half + 1.0 + at.dx.to_f64(), at.y + at.half + 1.0 + at.dy.to_f64())
+                if off < 1.0 { assert lo >= 0.0 && hi <= at.glass.to_f64() }
+                y += 59.75
+            }
+            x += 61.25
+        }
+        // In a corner of the screen the lens is in the frame's corner.
+        assert std.f64.abs(last.x - 273.96) < 0.001 && std.f64.abs(last.y - 273.96) < 0.001
+    }
+    // There the lens looks past the recording's corner (the glass starts at the corner, and the
+    // lens reads from before it), far enough to have the mouse three quarters of the way out
+    // from its middle: along each side of a square lens, along the diagonal of a round one.
+    let sq = lens_aimed(.Square, 0.0, 0.0)
+    assert sq.sx == 0 && sq.sy == 0 && sq.dx == -87 && lens_through(sq, 0.0, 0.0) == Point { x: 87.0, y: 87.0 }
+    let round = lens_aimed(.Circle, 0.0, 0.0)
+    assert round.sx == 0 && round.dx == -142 && lens_through(round, 0.0, 0.0) == Point { x: 142.0, y: 142.0 }
+    let far = lens_aimed(.Square, 2940.0, 1912.0)
+    assert far.sx + far.side == 2940 && far.sy + far.side == 1912 && std.f64.abs(lens_through(far, 2940.0, 1912.0).x - far.x - LENS_REACH * far.half) < 1.0
+    // At one edge, not a corner, only that way is held back.
+    let left = lens_aimed(.Square, 0.0, 956.0)
+    assert left.dx == -87 && std.f64.abs(lens_through(left, 0.0, 956.0).y - left.y) <= 0.5
+    // Away from the edges nothing is held back: the mouse is in the middle.
+    let mid = lens_aimed(.Circle, 700.0, 500.0)
+    let m = lens_through(mid, 700.0, 500.0)
+    assert std.f64.abs(m.x - mid.x) <= 0.5 && std.f64.abs(m.y - mid.y) <= 0.5
+}
+
+test "the lens slides along with the mouse: no jumps in where it is or what it shows" {
+    // Along a row from one side of the screen to the other, a source pixel at a time.
+    let steps: u64 = 0
+    for style in [ZoomStyle.Circle, ZoomStyle.Square] {
+        let before = lens_aimed(style, 0.0, 300.0)
+        let was = lens_through(before, 0.0, 300.0)
+        let x: f64 = 1.0
+        while x <= 2940.0 {
+            let at = lens_aimed(style, x, 300.0)
+            let now = lens_through(at, x, 300.0)
+            // The lens moves at most as far as the mouse does on the frame (0.65 px), and the
+            // mouse inside it by at most a magnified pixel and the glass's whole-pixel step.
+            assert std.f64.abs(at.x - before.x) <= 0.66 && at.y == before.y
+            assert std.f64.abs(now.x - was.x) <= 2.4 && std.f64.abs(now.y - was.y) <= 1.0
+            before = at
+            was = now
+            x += 1.0
+            steps += 1
+        }
+    }
+    assert steps == 2 * 2940
+}
+
+test "the lens keeps up with a moving mouse, glides over a jump and rests where the mouse does" {
+    // 1500 px/s to the right from 0.5 s to 1.5 s, sampled at 120 Hz, then still.
+    let samples: Vec<Cursor> = [Cursor { t: 0.0, x: 500.0, y: 400.0, down: false }]
+    for n in 1..121u64 { samples.push(Cursor { t: 0.5 + n.to_f64() / 120.0, x: 500.0 + n.to_f64() * 12.5, y: 400.0, down: false }) }
+    let tl = Timeline { width: 2940.0, height: 1912.0, scale: 2.0, duration: 5.0, cursor: samples }
+    let z = Span { start: 0.0, end: 5.0, at: Rect { x: 0.0, y: 0.0, w: 1470.0, h: 956.0 } }
+    // In mid-move the lens is on the mouse (a trailing average would be 225 px behind), and
+    // it's still before the move and after it.
+    assert std.f64.abs(lens_focus(tl, z, 1.0).x - 1250.0) < 0.001
+    assert std.f64.abs(lens_focus(tl, z, 0.3).x - 500.0) < 0.001 && std.f64.abs(lens_focus(tl, z, 1.7).x - 2000.0) < 0.001
+    // It sets off before the mouse does and never jumps: at 60 fps a frame moves it no further
+    // than the mouse goes in one (25 px) and changes its pace by an eighth of that, and the mouse is
+    // always near the middle of what the lens sees (190 px each way).
+    assert lens_focus(tl, z, 0.45).x > 500.0
+    let before = lens_focus(tl, z, 0.0)
+    let pace: f64 = 0.0
+    let n: f64 = 1.0
+    while n <= 120.0 {
+        let t = n / 60.0
+        let now = lens_focus(tl, z, t)
+        assert now.x >= before.x && now.x - before.x <= 25.5 && std.f64.abs(now.y - 400.0) < 0.001
+        assert std.f64.abs(now.x - before.x - pace) < 3.2
+        assert std.f64.abs(path_at(tl.cursor, t).x - now.x) < 40.0
+        pace = now.x - before.x
+        before = now
+        n += 1.0
+    }
+    // With no cursor samples the lens looks at the middle of the zoom's rectangle.
+    let blind = Timeline { width: 2940.0, height: 1912.0, scale: 2.0, duration: 5.0 }
+    assert lens_focus(blind, z, 1.0) == Point { x: 735.0, y: 478.0 }
+}
+
+test "the lens opens over a quarter second, closes the same way and never pops" {
+    let z = Span { start: 2.0, end: 5.0, at: Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 } }
+    assert lens_open(z, 1.9) == 0.0 && lens_open(z, 2.0) == 0.0 && lens_open(z, 2.0 + LENS_EASE) == 1.0 && lens_open(z, 3.5) == 1.0 && lens_open(z, 5.0) == 0.0 && lens_open(z, 6.0) == 0.0
+    assert std.f64.abs(lens_open(z, 2.1) - lens_open(z, 4.9)) < 0.000001
+    // A zoom shorter than the two eases opens part of the way and closes from there.
+    let tap = Span { start: 1.0, end: 1.2, at: z.at }
+    assert std.f64.abs(lens_open(tap, 1.1) - 0.4) < 0.000001 && lens_open(tap, 1.0) == 0.0 && lens_open(tap, 1.2) == 0.0
+
+    let look = ZoomLook { style: .Circle }
+    let shut = look.aim(Point { x: 1470.0, y: 956.0 }, 0.0, 498, 1920.0, 1248.0, 2940.0, 1912.0)
+    let wide = look.aim(Point { x: 1470.0, y: 956.0 }, 1.0, 498, 1920.0, 1248.0, 2940.0, 1912.0)
+    assert shut.alpha == 0.0 && std.f64.abs(shut.half - LENS_FROM * 249.0) < 0.001
+    assert wide.alpha == 1.0 && wide.half == 249.0
+    // Opening changes the lens's size and strength, not where it is or what it shows.
+    assert shut.x == wide.x && shut.dx == wide.dx && shut.side == wide.side
+    for fps in [30.0f64, 60.0] {
+        let alpha = shut.alpha
+        let half = shut.half
+        let n: f64 = 1.0
+        while n <= LENS_EASE * fps + 1.0 {
+            let at = look.aim(Point { x: 1470.0, y: 956.0 }, lens_open(z, 2.0 + n / fps), 498, 1920.0, 1248.0, 2940.0, 1912.0)
+            // A 30 fps frame adds at most a fifth of the opacity and a sixth of the size.
+            assert at.alpha >= alpha && at.alpha - alpha < 6.0 / fps
+            assert at.half >= half && (at.half - half) / 249.0 < 4.8 / fps
+            alpha = at.alpha
+            half = at.half
+            n += 1.0
+        }
+        assert alpha == 1.0 && half == 249.0
+    }
+}
+
+test "a round lens covers a disc, a square one a rounded square, with smooth edges" {
+    // A disc of radius 50 is 7854 pixels, and 8012 with every pixel its edge touches; a 100
+    // square with radius-16 corners is 9780, and 9967.
+    let disc = lensed(lens_bare(.Circle), 100.0, 50.0, 1.0)
+    let n = lens_painted(disc)
+    assert n > 7854 && n < 8012
+    assert disc.y[100 * 200 + 100] == 200 && disc.y[100 * 200 + 51] == 200 && disc.y[55 * 200 + 100] == 200
+    assert disc.y[56 * 200 + 56] == 128 && disc.y[100 * 200 + 150] == 128 && disc.y[10 * 200 + 10] == 128
+    // The glass's colour comes with it.
+    assert disc.u[50 * 100 + 50] == 90 && disc.u[50 * 100 + 26] == 90 && disc.u[5 * 100 + 5] == 128
+    let square = lensed(lens_bare(.Square), 100.0, 16.0, 1.0)
+    let m = lens_painted(square)
+    assert m > 9780 && m < 9967
+    assert square.y[56 * 200 + 56] == 200 && square.y[51 * 200 + 51] == 128 && square.y[51 * 200 + 100] == 200
+    // Half a pixel along, the pixel on the edge is half covered: half way to the glass.
+    let half = lensed(lens_bare(.Circle), 100.5, 50.0, 1.0)
+    assert half.y[100 * 200 + 150] == 164 && half.y[100 * 200 + 151] == 128 && half.y[100 * 200 + 149] == 200
+    // A lens that's fading in is part way there everywhere, and nothing at all at 0.
+    assert lensed(lens_bare(.Circle), 100.0, 50.0, 0.5).y[100 * 200 + 100] == 164
+    assert lens_painted(lensed(ZoomLook { style: .Circle }, 100.0, 50.0, 0.0)) == 0
+}
+
+test "the rim is a band in its colour just inside the edge, and the shadow falls outside it" {
+    let red = rgb_to_yuv(0xFF0000)
+    let rim = lensed(ZoomLook { style: .Circle, border: "#FF0000", border_width: 4.0, shadow: Shadow { opacity: 0.0 } }, 100.0, 50.0, 1.0)
+    assert rim.y[52 * 200 + 100] == red.y && rim.y[100 * 200 + 147] == red.y && rim.y[60 * 200 + 100] == 200
+    assert rim.v[26 * 100 + 50] == red.v && rim.v[50 * 100 + 50] == 128
+    // The rim doesn't change the lens's size.
+    assert lens_painted(rim) == lens_painted(lensed(lens_bare(.Circle), 100.0, 50.0, 1.0))
+
+    // A shadow 10 px soft, 6 px down, half black: dark just under the lens, fading out below,
+    // nothing above it (it's shifted down) or far away, and never over the glass.
+    let look = ZoomLook { style: .Circle, border_width: 0.0, shadow: Shadow { size: 10.0, opacity: 0.5, x: 0.0, y: 6.0 } }
+    let f = lensed(look, 100.0, 50.0, 1.0)
+    let under = f.y[152 * 200 + 100]
+    let lower = f.y[160 * 200 + 100]
+    assert under < 100 && under > 72 && lower > under && lower < 128
+    assert f.y[170 * 200 + 100] == 128 && f.y[38 * 200 + 100] == 128 && f.y[100 * 200 + 100] == 200
+    // It fades in with the lens.
+    assert lensed(look, 100.0, 50.0, 0.5).y[152 * 200 + 100] > under
+}
+
+test "the lens reads the glass shifted, and shows dark where it looks past the glass" {
+    let f = Frame.new(200, 200)
+    let glass = Frame.new(100, 100)
+    for j in 0..100u64 {
+        for i in 0..100u64 { glass.y[j * 100 + i] = (100 + i).to_u8() }
+    }
+    for value in mut glass.u { value = 90 }
+    // Frame pixel i shows glass pixel i - 40: the glass ends 10 px before the lens does.
+    f.lens(glass, LensAt { x: 100.0, y: 100.0, half: 50.0, round: 12.0, alpha: 1.0, sx: 0, sy: 0, side: 50, glass: 100, dx: -40, dy: -50 }, lens_bare(.Square), 1.0)
+    assert f.y[100 * 200 + 50] == 110 && f.y[100 * 200 + 120] == 180 && f.y[100 * 200 + 139] == 199
+    assert f.y[100 * 200 + 140] == 16 && f.y[100 * 200 + 149] == 16
+    assert f.u[50 * 100 + 60] == 90 && f.u[50 * 100 + 72] == 128
+}
+
+test "a Full zoom is sized by the amount; a lens takes the zooms and leaves the frame whole" {
+    let half = Rect { x: 480.0, y: 270.0, w: 960.0, h: 540.0 }
+    let tl = Timeline { width: 1920.0, height: 1080.0, scale: 2.0, duration: 10.0, zooms: [Span { start: 2.0, end: 5.0, at: half }] }
+    // At 2x a zoom is exactly as recorded.
+    let same = tl.clone()
+    let none = ZoomLook {}.prepare(mut same, 1920, 1080, 1920, 1080)
+    assert same == tl && none.spans.len() == 0 && none.glass.w == 0
+    // At 3x it shows a third of the frame, round the same middle; at 1.5x two thirds.
+    let closer = tl.clone()
+    let _ = ZoomLook { amount: 3.0 }.prepare(mut closer, 1920, 1080, 1920, 1080)
+    let c = crop_at(closer, 3.5)
+    assert std.f64.abs(c.w - 640.0) < 0.001 && std.f64.abs(c.h - 360.0) < 0.001 && std.f64.abs(c.x - 640.0) < 0.001 && std.f64.abs(c.y - 360.0) < 0.001
+    let wider = tl.clone()
+    let _ = ZoomLook { amount: 1.5 }.prepare(mut wider, 1920, 1080, 1920, 1080)
+    assert std.f64.abs(crop_at(wider, 3.5).w - 1280.0) < 0.001
+    // A lens: the frame is never cropped, and the lens has the zoom and a glass its size.
+    let whole = tl.clone()
+    let lens = ZoomLook { style: .Square }.prepare(mut whole, 1920, 1080, 1920, 1080)
+    assert whole.zooms.len() == 0 && crop_at(whole, 3.5) == Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 }
+    // (432 pixels wide showing 216 of the recording's, and 3 more each side on the glass.)
+    assert lens.spans == tl.zooms && lens.wide == 432 && lens.glass.w == 444 && lens.glass.h == 444 && lens.look.style == .Square && lens.sw == 1920.0
+    assert lens.look.aim(Point { x: 900.0, y: 500.0 }, 1.0, lens.wide, 1920.0, 1080.0, 1920.0, 1080.0).glass == lens.glass.w
+}
+
+test "old settings load with the Full zoom, and every zoom option reads back" {
+    let old: Settings = std.json.decode("{\"look\":{\"cursor\":{\"show\":false}}}") catch { std.json.Bad { .. } => Settings { look: Look { zoom: ZoomLook { size: 9.0 } } } }
+    assert old.look.zoom == ZoomLook {} && old.look.zoom.style == .Full && old.look.zoom.size == 0.4 && old.look.zoom.amount == 2.0
+    let part: Settings = std.json.decode("{\"look\":{\"zoom\":{\"style\":\"Circle\",\"shadow\":{\"opacity\":0.2}}}}") catch { std.json.Bad { .. } => Settings {} }
+    assert part.look.zoom.style == .Circle && part.look.zoom.shadow.opacity == 0.2 && part.look.zoom.border == "#FFFFFF" && part.look.zoom.size == 0.4
+    let look = ZoomLook { style: .Square, size: 0.55, amount: 3.0, border: "#FFCC00", border_width: 5.0, radius: 0.3, shadow: Shadow { size: 20.0, opacity: 0.8, x: 2.0, y: 4.0 } }
+    let back: ZoomLook = std.json.decode(std.json.encode(look)) catch { std.json.Bad { .. } => ZoomLook {} }
+    assert back == look
+}
+
+test "the Settings controls change the zoom's style, size and amount and save them" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        let a = App {}
+        zoom_option(mut a, .Style { i: 1 })
+        assert a.settings.look.zoom.style == .Circle
+        zoom_option(mut a, .Style { i: 2 })
+        zoom_option(mut a, .Size { i: 2 })
+        zoom_option(mut a, .Amount { i: 0 })
+        let z = a.settings.look.zoom
+        assert z.style == .Square && z.size == 0.55 && z.amount == 1.5 && a.status == ""
+        let saved: Settings = std.json.decode(std.sys.Fs.read_text("/home/me/Library/Application Support/Vein/settings.json") ?? "") catch { std.json.Bad { .. } => Settings {} }
+        assert saved == a.settings
+        // The page shows the choice nearest what settings.json says, and a wild index is the last.
+        assert nearest_choice(LENS_SIZES, 0.55) == 2 && nearest_choice(LENS_SIZES, 0.3) == 0 && nearest_choice(ZOOM_AMOUNTS, 2.2) == 1 && z.style_index() == 2
+        zoom_option(mut a, .Amount { i: 99 })
+        assert a.settings.look.zoom.amount == 3.0
+
+        // What was edited in the file by hand since is kept, and takes effect.
+        let path = "/home/me/Library/Application Support/Vein/settings.json"
+        std.sys.write_text(path, "{\"hotkeys\":{\"zoom\":\"ctrl+opt+x\"},\"look\":{\"zoom\":{\"style\":\"Circle\",\"border\":\"#FFCC00\",\"radius\":0.3}}}")?
+        a.rekey = false
+        zoom_option(mut a, .Size { i: 0 })
+        let kept: Settings = std.json.decode(std.sys.Fs.read_text(path) ?? "") catch { std.json.Bad { .. } => Settings {} }
+        assert kept.look.zoom == ZoomLook { style: .Circle, size: 0.28, border: "#FFCC00", radius: 0.3 }
+        assert kept.hotkeys.zoom == "ctrl+opt+x" && a.settings == kept && a.rekey
+        // A file that can't be read is left alone, and the page says so.
+        std.sys.write_text(path, "{ not json")?
+        zoom_option(mut a, .Style { i: 0 })
+        assert (std.sys.Fs.read_text(path) ?? "") == "{ not json" && a.status.contains("settings.json") && a.settings == kept
+    }
+}

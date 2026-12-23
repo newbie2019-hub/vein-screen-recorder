@@ -1,0 +1,575 @@
+namespace vein
+
+/// Recording, in `capture_mac.m`. Start and stop run in the background: poll `state`.
+extern service Rec {
+    fn start(path: [u8], fps: u32, kbps: u32, audio: u32, kind: u32, id: u32) -> i32 = "vein_rec_start"
+    fn mute(kind: u32, off: u32) = "vein_rec_mute"
+    fn targets(mut out: [u8]) -> u64 = "vein_rec_targets"
+    fn area(mut out: [f64]) = "vein_rec_area"
+    fn key_down(code: u32) -> u32 = "vein_key_down"
+    fn exe_path(mut out: [u8]) -> u64 = "vein_exe_path"
+    fn open_path(path: [u8], reveal: u32) = "vein_open_path"
+    fn log_to_file() = "vein_log_to_file"
+    fn shoot(i: u32, maxw: u32) = "vein_rec_shoot"
+    fn shot(i: u32, mut out: [u8], mut dims: [u32]) -> u32 = "vein_rec_shot"
+    fn crop(x: f64, y: f64, w: f64, h: f64) = "vein_rec_region"
+    fn mic_name(mut out: [u8]) -> u64 = "vein_mic_name"
+    fn thumb(path: [u8], maxw: u32, mut out: [u8], mut info: [f64]) -> u32 = "vein_media_thumb"
+    fn menu_update(recording: u32, secs: f64, bar: u32, record_hint: [u8], bar_hint: [u8]) = "vein_menu_update"
+    fn menu_take() -> u32 = "vein_menu_take"
+    fn key_capture(on: u32) = "vein_key_capture"
+    fn key_captured(mut mods: u32) -> i32 = "vein_key_captured"
+    fn stop() -> i32 = "vein_rec_stop"
+    fn state() -> i32 = "vein_rec_state"
+    fn frames() -> i32 = "vein_rec_frames"
+    fn size(mut w: u32, mut h: u32) = "vein_rec_size"
+    fn now() -> f64 = "vein_rec_now"
+    fn scale() -> f64 = "vein_rec_scale"
+    fn drain_cursor(mut out: [f64]) -> u64 = "vein_rec_drain_cursor"
+    fn screen_points(mut w: f64, mut h: f64) = "vein_rec_screen_points"
+    fn stamp(mut out: [u8]) -> u64 = "vein_rec_stamp"
+    fn sleep_ms(ms: u32) = "vein_rec_sleep_ms"
+}
+
+/// Export, in `media.c`.
+extern service Media {
+    fn open(path: [u8], mut w: u32, mut h: u32) -> i32 = "vein_exp_open"
+    fn advance(t_us: i64) -> i32 = "vein_exp_advance"
+    fn scale(cx: i32, cy: i32, cw: i32, ch: i32, mut y: [u8], mut u: [u8], mut v: [u8]) -> i32 = "vein_exp_scale"
+    fn content(w: u32, h: u32) = "vein_exp_content"
+    fn create(path: [u8], codec: [u8], w: u32, h: u32, fps: u32, kbps: u32) -> i32 = "vein_exp_create"
+    fn encode(y: [u8], u: [u8], v: [u8], index: i64) -> i32 = "vein_exp_encode"
+    fn audio(until_us: i64, system: f64, mic: f64, last: u32) -> i32 = "vein_exp_audio"
+    fn finish() -> i32 = "vein_exp_finish"
+}
+
+/// Text recognition, in `ocr_mac.m`: reads the export decoder's current frame.
+extern service Ocr {
+    fn reset() = "vein_ocr_reset"
+    fn current(mut out: [u8]) -> i64 = "vein_ocr_current"
+}
+
+/// A problem to report to the user.
+@derive(Show)
+pub struct Failed { why: str }
+
+/// `Rec.state()` values.
+pub const RECORDING: i32 = 2
+pub const STOPPING: i32 = 3
+pub const DONE: i32 = 4
+
+/// `Rec.start` audio bits.
+pub const AUDIO_SYSTEM: u32 = 1
+pub const AUDIO_MIC: u32 = 2
+
+/// What to record: a display, or one app window, as `Rec.targets` lists them.
+@derive(Eq, Show)
+pub struct Target {
+    window: bool = false
+    id: u32 = 0
+    /// "App — title" for a window, the display's name for a display.
+    label: str = ""
+    /// The display's name, or the window's app.
+    name: str = ""
+    /// The window's title.
+    detail: str = ""
+    /// The window's app bundle (for its icon).
+    app: str = ""
+    /// The display's size in pixels.
+    pw: u32 = 0
+    ph: u32 = 0
+    /// The display's AppKit frame: x, y (from the bottom-left of the main display), w, h.
+    frame: Vec<f64> = []
+    /// Record only the part of the display given to `Rec.crop`.
+    part: bool = false
+}
+
+/// Parses `Rec.targets` lines: "D <id> <name>\t<pw> <ph>\t<x> <y> <w> <h>" or
+/// "W <id> <app>\t<title>\t<bundle path>" (fields after the name may be missing).
+pub fn parse_targets(text: str) -> Vec<Target> {
+    let out: Vec<Target> = []
+    for l in text.lines() {
+        let parts = l.split(" ")
+        if parts.len() < 3 || (parts[0] != "D" && parts[0] != "W") { continue }
+        let id = std.num.parse_u64(parts[1]) ?? continue
+        let skip = parts[0].len() + parts[1].len() + 2
+        let rest = l[skip..l.len()].clone()
+        let f = rest.split("\t")
+        let t = Target { window: parts[0] == "W", id: id.to_u32(), name: f[0].clone(), label: f[0].clone() }
+        if t.window {
+            if f.len() > 1 { t.detail = f[1].clone() }
+            if f.len() > 2 { t.app = f[2].clone() }
+            if t.detail.len() > 0 { t.label = "${t.name} — ${t.detail}" }
+        } else {
+            if f.len() > 1 {
+                let wh = f[1].split(" ")
+                if wh.len() == 2 {
+                    t.pw = (std.num.parse_u64(wh[0]) ?? 0).to_u32()
+                    t.ph = (std.num.parse_u64(wh[1]) ?? 0).to_u32()
+                }
+            }
+            if f.len() > 2 {
+                for n in f[2].split(" ") { t.frame.push(std.num.parse_f64(n) ?? 0.0) }
+            }
+        }
+        out.push(t)
+    }
+    out
+}
+
+test "target lines carry sizes, frames, titles and app bundles" {
+    let ts = parse_targets("D 1 Built-in Display\t2940 1912\t0 0 1470 956\nW 7 Safari\tApple — Start\t/Applications/Safari.app\nW 8 Notes\n")
+    assert ts.len() == 3
+    assert ts[0].pw == 2940 && ts[0].ph == 1912 && ts[0].frame.len() == 4 && ts[0].frame[2] == 1470.0
+    assert ts[1].window && ts[1].name == "Safari" && ts[1].detail == "Apple — Start" && ts[1].app == "/Applications/Safari.app"
+    assert ts[1].label == "Safari — Apple — Start"
+    assert ts[2].label == "Notes" && ts[2].app == ""
+}
+
+/// Lists what can be recorded, displays first (the one with the mouse leading).
+pub fn targets() -> Vec<Target> needs { Rec } {
+    let buf = Vec.zeroed_u8(262144)
+    let n = Rec.targets(mut buf)
+    parse_targets(std.text.from_utf8_slice(buf.slice(0, n)) ?? "")
+}
+
+/// A span end meaning "until the recording ends"; `Session.save` replaces it.
+pub const OPEN: f64 = 1000000000.0
+
+/// The source recording: native pixels, 60 fps, a high bitrate cap. Static screens cost
+/// almost nothing, since frames only arrive when something changes.
+priv const SOURCE_FPS: u32 = 60
+priv const SOURCE_KBPS: u32 = 40000
+
+priv const USAGE: str = """
+usage:
+  vein [--background]                    open the recorder (--background: toolbar hidden until a hotkey)
+  vein targets                           list the displays and windows that can be recorded
+  vein record DIR SECONDS [--display ID | --window ID] [--no-mic] [--no-system]
+  vein login on|off                      start Vein (in the background) when you log in
+  vein scan DIR                          find secrets on screen and blur them in DIR/events.json
+  vein export DIR OUT.mp4 [--preset share|small] [--cursor SIZE] [--system GAIN] [--mic GAIN]
+"""
+
+/// Output settings for an export. `max_w` 0 keeps the source width.
+@derive(Copy, Eq, Show)
+pub struct Preset { fps: u32 = 30, max_w: u32 = 1920, hevc: bool = false, kbps: u32 = 4000 }
+
+/// Everything an export can be told: the preset, the cursor size (1 = normal) and the
+/// system audio and microphone volumes (1 = as recorded).
+@derive(Eq, Show)
+pub struct ExportOpts { preset: Preset = Preset {}, cursor: f64 = 1.0, system: f64 = 1.0, mic: f64 = 1.0, look: Look = Look {} }
+
+/// `share` plays everywhere; `small` is HEVC at half the bitrate.
+pub fn preset(name: str) -> Preset fails { Failed } {
+    if name == "share" { return Preset {} }
+    if name == "small" { return Preset { fps: 30, max_w: 1920, hevc: true, kbps: 2000 } }
+    if name == "smooth" { return Preset { fps: 60, max_w: 1920, hevc: false, kbps: 8000 } }
+    if name == "sharp" { return Preset { fps: 60, max_w: 2560, hevc: true, kbps: 10000 } }
+    fail Failed { why: "unknown preset '$name' (share, small, smooth, sharp)" }
+}
+
+/// The codec for a preset. `vsrc_encoder` in source.c turns it into the best encoder this
+/// machine has: VideoToolbox on macOS; Media Foundation or the GPU's on Windows; then software.
+fn codec(p: Preset) -> str {
+    if p.hevc { "hevc" } else { "h264" }
+}
+
+fn even(x: f64) -> i32 {
+    (std.f64.floor(x / 2.0) * 2.0).to_i64().to_i32()
+}
+
+/// What a failed `Rec.state()` means.
+pub fn state_error(s: i32) -> str {
+    if s == -3i32 { return "no display to record" }
+    if s == -4i32 { return "that window closed before recording started" }
+    if s == -5i32 { return "the recording stopped with an error; its folder keeps what was captured" }
+    if s == -20i32 && std.os.target() is .Windows { return "screen capture didn't start: Windows wouldn't share that display (it refuses on the lock screen and some two-GPU laptops)" }
+    if s == -20i32 { return "screen capture didn't start: check Screen Recording and Microphone in System Settings" }
+    "the encoder or file failed (error $s)"
+}
+
+/// The recording's folder name without its parent, for messages.
+fn short(dir: str) -> str {
+    let parts = dir.split("/")
+    parts.get_cloned(parts.len() - 1) ?? dir.clone()
+}
+
+/// A recording: its folder and everything seen besides the pixels.
+pub struct Session {
+    dir: str = ""
+    tl: Timeline = Timeline { width: 0.0, height: 0.0, scale: 1.0, duration: 0.0 }
+    buf: Vec<f64> = []
+    keys: KeyLog = KeyLog {}
+}
+
+/// Starts recording `what` into `dir` (`audio`: which of `AUDIO_SYSTEM | AUDIO_MIC` start
+/// on; `Rec.mute` switches them later). It runs in the background: poll `Rec.state()` and
+/// `s.poll()`.
+pub fn Session.begin(dir: str, audio: u32, what: Target, look: Look = Look {}) -> Session needs { Rec, Cam, Keys, std.sys.Fs } fails { Failed, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let kind: u32 = if what.window { 1 } else if what.part { 2 } else { 0 }
+    let r = Rec.start(std.bytes.of_str(std.path.join(dir, "screen.mp4")), SOURCE_FPS, SOURCE_KBPS, audio, kind, what.id)
+    if r == -2i32 { fail Failed { why: "allow Screen Recording for this app in System Settings, then try again" } }
+    if r < 0i32 { fail Failed { why: "couldn't start recording (error $r)" } }
+    camera_begin(dir, look.camera)
+    Session { dir: dir.clone(), buf: Vec.filled(4096, 0.0), keys: KeyLog.begin(look.keys) }
+}
+
+/// Pulls new cursor samples into the timeline, and the frame size once capture has started.
+pub fn Session.poll(mut s: Session) needs { Rec, Keys } {
+    if s.tl.width == 0.0 && Rec.state() >= RECORDING {
+        let w: u32 = 0
+        let h: u32 = 0
+        Rec.size(mut w, mut h)
+        s.tl.width = w.to_f64()
+        s.tl.height = h.to_f64()
+        s.tl.scale = Rec.scale()
+    }
+    let more = true
+    while more {
+        let n = Rec.drain_cursor(mut s.buf)
+        for i in 0..n {
+            let b = s.buf[i * 4 + 3].to_u64()
+            s.tl.cursor.push(Cursor { t: s.buf[i * 4], x: s.buf[i * 4 + 1], y: s.buf[i * 4 + 2], down: b != 0 })
+        }
+        more = n == s.buf.len() / 4
+    }
+    s.keys.drain(mut s.tl.keys)
+}
+
+/// Asks the recorder to stop; `Rec.state()` reaches `DONE` (or an error) once the file is closed.
+pub fn Session.stop(mut s: Session) needs { Rec, Cam, Keys } {
+    s.tl.duration = Rec.now()
+    let _ = Rec.stop()
+    Keys.stop()
+    s.tl.camera = camera_end(s.tl.width / s.tl.scale, s.tl.height / s.tl.scale)
+}
+
+/// Writes DIR/events.json, ending open blurs and zooms where the recording ended.
+pub fn Session.save(mut s: Session) needs { Rec, Keys, std.sys.Fs } fails { std.sys.IoError } {
+    s.poll()
+    if s.tl.duration == 0.0 { s.tl.duration = Rec.now() }
+    let d = s.tl.duration
+    for b in mut s.tl.blurs { b.end = std.f64.min(b.end, d) }
+    for z in mut s.tl.zooms { z.end = std.f64.min(z.end, d) }
+    for m in mut s.tl.marks { m.end = std.f64.min(m.end, d) }
+    std.sys.write_text(std.path.join(s.dir, "events.json"), std.json.encode(s.tl))?
+}
+
+fn wait_while(state: i32) -> i32 needs { Rec } {
+    while Rec.state() == state { Rec.sleep_ms(20) }
+    Rec.state()
+}
+
+/// Records the screen for `secs` seconds into DIR/screen.mp4 and DIR/events.json.
+fn record(dir: str, secs: f64, audio: u32, what: Target, look: Look) needs { Rec, Cam, Keys, std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let s = Session.begin(dir, audio, what, look)?
+    if s.keys.asked && !s.keys.on { std.sys.Stdio.eprintln("vein: $KEYS_ACCESS") }
+    let started = wait_while(1)
+    if started < 0i32 { fail Failed { why: state_error(started) } }
+    s.poll()
+    std.sys.Stdio.eprintln("recording ${s.tl.width}x${s.tl.height} for ${secs}s into $dir")
+    while Rec.now() < secs && Rec.state() == RECORDING {
+        Rec.sleep_ms(100)
+        s.poll()
+    }
+    s.stop()
+    let end = wait_while(STOPPING)
+    // Saved whatever happened: the fragmented screen.mp4 keeps what was captured.
+    s.save()?
+    if end < 0i32 { fail Failed { why: state_error(end) } }
+    std.sys.Stdio.eprintln("wrote ${Rec.frames()} frames and ${s.tl.cursor.len()} cursor samples")
+}
+
+/// Renders a recording into a video file a few frames at a time, so a UI can keep running
+/// between steps: zooms, blurs, the cursor and click ripples, mixed audio, at the preset's
+/// size, frame rate and bitrate.
+pub struct Exporter {
+    out: str = ""
+    o: ExportOpts = ExportOpts {}
+    tl: Timeline = Timeline { width: 0.0, height: 0.0, scale: 1.0, duration: 0.0 }
+    f: Frame = Frame.new(0, 0)
+    poly: Vec<Point> = []
+    sw: u32 = 0
+    sh: u32 = 0
+    ow: i32 = 0
+    i: u64 = 0
+    frames: u64 = 0
+    ci: u64 = 0
+    // -- zoom fields --
+    /// The magnifier lens, for the zoom styles that don't zoom the whole frame (zoom_fx.blood).
+    lens: Lens = Lens {}
+    /// The frame that's encoded: the content (`f`) placed by the backdrop, with the camera
+    /// and keystrokes on top.
+    canvas: Frame = Frame.new(0, 0)
+    // -- cursor fields --
+
+    // -- background fields --
+    /// The backdrop painted for this export, and where the content sits in it.
+    back: Backing = Backing {}
+
+    // -- camera fields --
+    cam: CameraPlay = CameraPlay {}
+
+    // -- keys fields --
+}
+
+pub fn Exporter.open(dir: str, out: str, o: ExportOpts) -> Exporter needs { Media, Cam, Keys, Pics, std.sys.Fs } fails { Failed, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let tl: Timeline = std.json.decode(std.sys.Fs.read_text(std.path.join(dir, "events.json"))?)?
+    let e = Exporter { out: out.clone(), o: o.clone(), poly: arrow() }
+    errdefer { let _ = Media.finish() }
+    let opened = Media.open(std.bytes.of_str(std.path.join(dir, "screen.mp4")), mut e.sw, mut e.sh)
+    if opened < 0i32 { fail Failed { why: "can't read ${short(dir)}/screen.mp4 (error $opened)" } }
+    let p = o.preset
+    // The backdrop sizes the canvas (within the preset's width) and the content inside it;
+    // without one they're the same, as wide as the preset allows.
+    let place = o.look.background.place(e.sw.to_u64(), e.sh.to_u64(), p.max_w.to_u64())
+    e.ow = place.w.to_i32()
+    e.f = Frame.new(place.w, place.h)
+    e.canvas = Frame.new(place.cw, place.ch)
+    // -- open: cursor --
+
+    // -- open: background --
+    // The decoder scales to the content's size, not the canvas's that's encoded.
+    Media.content(place.w.to_u32(), place.h.to_u32())
+    e.back = o.look.background.prepare(place, tl.scale * place.w.to_f64() / e.sw.to_f64())
+
+    // -- open: camera --
+    e.cam = CameraPlay.open(dir, tl.camera, o.look.camera)
+
+    // -- open: keys --
+
+    let created = Media.create(std.bytes.of_str(out), std.bytes.of_str(codec(p)), e.canvas.w.to_u32(), e.canvas.h.to_u32(), p.fps, p.kbps)
+    if created < 0i32 { fail Failed { why: "can't create $out with ${codec(p)} (error $created)" } }
+    e.frames = std.f64.ceil(tl.duration * p.fps.to_f64()).to_u64()
+    // -- open: zoom --
+    // The zoom look sizes the timeline's zooms, or takes them out of it to draw as a lens.
+    e.lens = o.look.zoom.prepare(mut tl, place.w, place.h, e.sw, e.sh)
+    e.tl = move tl
+    e
+}
+
+/// How far along the export is, 0 to 1.
+pub fn Exporter.progress(e: Exporter) -> f64 {
+    if e.frames == 0 { 1.0 } else { e.i.to_f64() / e.frames.to_f64() }
+}
+
+/// Renders up to `n` more frames. Returns true once the file is finished.
+pub fn Exporter.step(mut e: Exporter, n: u64) -> bool needs { Media, Cam, Keys, Pics } fails { Failed } {
+    errdefer { let _ = Media.finish() }
+    let fps = e.o.preset.fps.to_f64()
+    let stop = std.num.min(e.frames, e.i + n)
+    while e.i < stop {
+        let i = e.i
+        let t = i.to_f64() / fps
+        if Media.advance((t * 1000000.0).to_i64()) < 0i32 { fail Failed { why: "can't decode the recording at ${t}s" } }
+        let c = crop_at(e.tl, t)
+        let cx = even(c.x)
+        let cy = even(c.y)
+        let cw = std.num.min(even(c.w), e.sw.to_i32() - cx)
+        let ch = std.num.min(even(c.h), e.sh.to_i32() - cy)
+        if Media.scale(cx, cy, cw, ch, mut e.f.y, mut e.f.u, mut e.f.v) < 0i32 { fail Failed { why: "can't scale frame $i" } }
+
+        // Source pixels -> output pixels for this frame's crop.
+        let k = e.ow.to_f64() / cw.to_f64()
+        let ox = cx.to_f64()
+        let oy = cy.to_f64()
+        for b in e.tl.blurs {
+            if b.active(t) { e.f.blur(Rect { x: (b.at.x - ox) * k, y: (b.at.y - oy) * k, w: b.at.w * k, h: b.at.h * k }) }
+        }
+        // Drawings go over the blurs, so a box drawn around a hidden secret still shows.
+        for m in e.tl.marks { e.f.mark(m, t, ox, oy, k) }
+        if e.tl.cursor.len() > 0 {
+            e.ci = cursor_index(e.tl.cursor, e.ci, t)
+            e.f.pointer(e.o.look.cursor, e.tl.cursor, e.ci, t, e.poly, ox, oy, k, e.o.cursor * e.tl.scale * k)
+        }
+        // -- step: zoom --
+        // A lens zoom goes over everything drawn so far, with all of it drawn again inside.
+        e.lens.draw(mut e.f, e.tl, e.o, e.ci, t, e.poly)?
+        // The look, in paint order: backdrop, then the camera and keystrokes on top.
+        e.f.onto(mut e.canvas, e.back)
+        e.canvas.camera(mut e.cam, e.o.look.camera, t)
+        e.canvas.keys(e.tl.keys, e.o.look.keys, t)
+        if Media.encode(e.canvas.y, e.canvas.u, e.canvas.v, i.to_i64()) < 0i32 { fail Failed { why: "can't encode frame $i" } }
+        let until = ((i + 1).to_f64() / fps * 1000000.0).to_i64()
+        if Media.audio(until, e.o.system, e.o.mic, 0) < 0i32 { fail Failed { why: "can't encode audio at ${t}s" } }
+        e.i += 1
+    }
+    if e.i < e.frames { return false }
+    if Media.audio((e.frames.to_f64() / fps * 1000000.0).to_i64(), e.o.system, e.o.mic, 1) < 0i32 { fail Failed { why: "can't finish the audio" } }
+    if Media.finish() < 0i32 { fail Failed { why: "can't finish ${e.out}" } }
+    true
+}
+
+/// Exports DIR into OUT in one go.
+pub fn export(dir: str, out: str, o: ExportOpts) needs { Media, Cam, Keys, Pics, std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let e = Exporter.open(dir, out, o)?
+    while !e.step(1000)? {}
+    if e.back.note.len() > 0 { std.sys.Stdio.eprintln("vein: ${e.back.note}") }
+    std.sys.Stdio.eprintln("wrote ${e.frames} frames (${e.canvas.w}x${e.canvas.h}, ${o.preset.fps} fps) to $out")
+}
+
+/// Seconds between text-recognition passes. A secret on screen for less than this can slip
+/// through, so the blur on each find also reaches back and forward one pass.
+pub const SCAN_EVERY: f64 = 0.5
+
+/// Reads the recording's text a pass at a time and follows the secrets it finds.
+pub struct Scanner {
+    t: f64 = 0.0
+    prev: f64 = 0.0
+    duration: f64 = 0.0
+    last: Vec<Hit> = []
+    found: Vec<Found> = []
+    buf: Vec<u8> = []
+}
+
+pub fn Scanner.open(dir: str, duration: f64) -> Scanner needs { Media, Ocr } fails { Failed } {
+    let w: u32 = 0
+    let h: u32 = 0
+    let opened = Media.open(std.bytes.of_str(std.path.join(dir, "screen.mp4")), mut w, mut h)
+    if opened < 0i32 {
+        let _ = Media.finish()
+        fail Failed { why: "can't read ${short(dir)}/screen.mp4 (error $opened)" }
+    }
+    Ocr.reset()
+    Scanner { duration, buf: Vec.zeroed_u8(1048576) }
+}
+
+pub fn Scanner.progress(s: Scanner) -> f64 {
+    if s.duration <= 0.0 { 1.0 } else { std.f64.min(s.t / s.duration, 1.0) }
+}
+
+/// Reads one more frame. Returns true once the whole recording is read.
+pub fn Scanner.step(mut s: Scanner) -> bool needs { Media, Ocr } fails { Failed } {
+    if s.t > s.duration {
+        merge(mut s.found, [], s.prev, s.duration)
+        let _ = Media.finish()
+        return true
+    }
+    if Media.advance((s.t * 1000000.0).to_i64()) < 0i32 {
+        let _ = Media.finish()
+        fail Failed { why: "can't decode the recording at ${s.t}s" }
+    }
+    // -1: same picture as last time, so the same secrets; -2: nothing readable.
+    let n = Ocr.current(mut s.buf)
+    if n >= 0i64 {
+        let text = std.text.from_utf8_slice(s.buf.slice(0, n.to_u64())) ?? ""
+        s.last = find_in_text(text)
+    } else if n == -2i64 {
+        s.last.clear()
+    }
+    merge(mut s.found, s.last, s.prev, s.t)
+    s.prev = s.t
+    s.t += SCAN_EVERY
+    false
+}
+
+pub fn Found.span(f: Found) -> Span {
+    Span { start: f.start, end: f.end, at: f.at }
+}
+
+/// Finds secrets in DIR and adds a blur for each to DIR/events.json.
+fn scan(dir: str) needs { Media, Ocr, std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = std.path.join(dir, "events.json")
+    let tl: Timeline = std.json.decode(std.sys.Fs.read_text(path)?)?
+    let s = Scanner.open(dir, tl.duration)?
+    while !s.step()? {}
+    for g in groups(s.found) {
+        std.sys.Stdio.eprintln("${g.kind.label()} ${mask(g.text)} ${clock(g.first)}-${clock(g.last)} (${g.count}x)")
+    }
+    for f in s.found { tl.blurs.push(f.span()) }
+    std.sys.write_text(path, std.json.encode(tl))?
+    std.sys.Stdio.eprintln("added ${s.found.len()} blurs to $path")
+}
+
+/// The value after `--name`, if given.
+fn flag(a: Vec<str>, name: str) -> Option<str> {
+    for i in 0..a.len() {
+        if a[i] == "--$name" && i + 1 < a.len() { return .Some(a[i + 1].clone()) }
+    }
+    .None
+}
+
+fn has(a: Vec<str>, name: str) -> bool {
+    a.contains("--$name")
+}
+
+fn run(a: Vec<str>) needs { Rec, Media, Ocr, Cam, Keys, Pics, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Failed, std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow } {
+    let cmd = a.get_cloned(0) ?? ""
+    if cmd == "record" && a.len() >= 3 {
+        let audio = (if has(a, "no-system") { 0 } else { AUDIO_SYSTEM }) | (if has(a, "no-mic") { 0 } else { AUDIO_MIC })
+        let what = if flag(a, "window") is .Some(w) {
+            Target { window: true, id: std.num.parse_u32(w)? }
+        } else {
+            Target { id: std.num.parse_u32(flag(a, "display") ?? "0")? }
+        }
+        return record(a[1], std.num.parse_f64(a[2])?, audio, what, load_settings().0.look)?
+    }
+    if cmd == "targets" {
+        for t in targets() { std.sys.Stdio.eprintln("${if t.window { "window " } else { "display" }} ${t.id}  ${t.label}") }
+        return
+    }
+    if cmd == "login" && a.len() >= 2 {
+        set_login(a[1] == "on")?
+        std.sys.Stdio.eprintln(if a[1] == "on" { "Vein will start when you log in (${login_plist()})" } else { "Vein won't start at login" })
+        return
+    }
+    if cmd == "scan" && a.len() >= 2 { return scan(a[1])? }
+    if cmd == "export" && a.len() >= 3 {
+        let o = ExportOpts {
+            preset: preset(flag(a, "preset") ?? "share")?
+            cursor: std.num.parse_f64(flag(a, "cursor") ?? "1")?
+            system: std.num.parse_f64(flag(a, "system") ?? "1")?
+            mic: std.num.parse_f64(flag(a, "mic") ?? "1")?
+            look: load_settings().0.look
+        }
+        return export(a[1], a[2], o)?
+    }
+    fail Failed { why: USAGE }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Rec, Media, Ocr, Cam, Keys, Pics, ui.WindowHost } {
+        let a = std.os.args()
+        if a.len() == 0 || (a.len() == 1 && a[0] == "--background") { return run_app(a.len() == 1) }
+        try {
+            run(a)?
+            0
+        } catch {
+            Failed { why } => {
+                std.sys.Stdio.eprintln("vein: $why")
+                1
+            }
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("vein: $path: $kind")
+                1
+            }
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("vein: events.json isn't valid")
+                1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("vein: SECONDS, SIZE, GAIN and ID must be numbers")
+                1
+            }
+            std.Overflow { .. } => {
+                std.sys.Stdio.eprintln("vein: that ID is too big")
+                1
+            }
+        }
+    }
+}
+
+test "presets: share plays everywhere, small is HEVC, others are refused" {
+    assert !preset("share")?.hevc
+    assert preset("small")?.hevc
+    assert (preset("nope") catch { Failed { .. } => preset("share")? }) == preset("share")?
+}
+
+test "flags read the value after their name" {
+    let a: Vec<str> = ["export", "d", "o.mp4", "--preset", "small", "--no-mic"]
+    assert flag(a, "preset") == .Some("small")
+    assert flag(a, "cursor") == .None
+    assert has(a, "no-mic") && !has(a, "no-system")
+}

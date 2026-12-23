@@ -1,0 +1,693 @@
+// A backdrop behind the recording at export: the recording sits on a colour, gradient or image
+// with padding, rounded corners and a soft shadow. The background and the shadow are painted
+// once per export (`Backdrop.prepare`); each frame is a copy of that with the recording placed
+// on top (`Frame.onto`), so only the corners cost more than a row copy.
+namespace vein
+
+/// Background images, in `backdrop_mac.m`.
+extern service Pics {
+    // Draws the image at `path` to cover `w`x`h` (centred, the overflow cropped) into `rgba`:
+    // four bytes a pixel, top row first. 0, or a negative error.
+    fn load(path: [u8], w: u32, h: u32, mut rgba: [u8]) -> i32 = "vein_pics_load"
+    // Asks for an image with the system's open panel. The path's length, 0 if cancelled.
+    fn choose(mut out: [u8]) -> u64 = "vein_pics_choose"
+}
+
+/// The shadow under the recording, in screen points like the corner radius: `size` is how far
+/// it spreads (a CSS blur radius), `x` and `y` shift it. `opacity` 0 means no shadow.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Shadow { size: f64 = 36.0, opacity: f64 = 0.5, x: f64 = 0.0, y: f64 = 14.0 }
+
+/// The background of an exported video, in settings.json under "look" -> "background".
+@derive(std.Json, Eq, Show)
+pub struct Backdrop {
+    enabled: bool = false
+    /// "gradient", "colour" or "image".
+    kind: str = "gradient"
+    /// A built-in gradient ("vein", "ember", "sunset", "ocean", "midnight", "graphite"), or
+    /// "custom" for `stops` and `angle`.
+    gradient: str = "vein"
+    /// The custom gradient: two or more "#RRGGBB" colours, evenly spaced, and its direction in
+    /// degrees as in CSS (0 up, 90 right, 180 down).
+    stops: Vec<str> = ["#141E30", "#35577D", "#8FB8DE"]
+    angle: f64 = 135.0
+    /// "#RRGGBB", for kind "colour".
+    colour: str = "#1B1B1F"
+    /// An image file, for kind "image": it covers the canvas, cropped to fit.
+    image: str = ""
+    /// The space around the recording, as a fraction of the canvas's shorter side.
+    padding: f64 = 0.06
+    /// The recording's corner radius in screen points.
+    radius: f64 = 12.0
+    shadow: Shadow = Shadow {}
+    /// The video's shape: "auto" (the recording's, plus the padding) or a ratio such as
+    /// "16:9", "9:16", "1:1" or "4:3", with the recording centred inside.
+    aspect: str = "auto"
+}
+
+/// The built-in gradients, in the order the Settings button goes through them.
+pub const GRADIENTS: [str; 6] = ["vein", "ember", "sunset", "ocean", "midnight", "graphite"]
+priv const LABELS: [str; 6] = ["Vein", "Ember", "Sunset", "Ocean", "Midnight", "Graphite"]
+
+/// The Settings page's paddings: small, medium, large.
+pub const PADS: [f64; 3] = [0.03, 0.06, 0.1]
+
+/// Used when a colour in settings.json can't be read.
+priv const FALLBACK: u32 = 0x1B1B1F
+
+/// Colours (0xRRGGBB) spaced evenly along a direction.
+@derive(Eq, Show)
+pub struct Gradient { stops: Vec<u32>, angle: f64 }
+
+/// A built-in gradient by name; an unknown name gives "vein".
+pub fn gradient(name: str) -> Gradient {
+    if name == "ember" { return Gradient { stops: [0xFFB547, 0xF2542D, 0x8C1C13], angle: 135.0 } }
+    if name == "sunset" { return Gradient { stops: [0xFFC371, 0xFF5F6D, 0x7B2FF7], angle: 160.0 } }
+    if name == "ocean" { return Gradient { stops: [0x0B3D91, 0x1E88C8, 0x5CE1E6], angle: 135.0 } }
+    if name == "midnight" { return Gradient { stops: [0x0B1026, 0x1C2A5E, 0x4B3F8F], angle: 150.0 } }
+    if name == "graphite" { return Gradient { stops: [0x3A3D45, 0x15161A], angle: 180.0 } }
+    Gradient { stops: [0x1A0206, 0x8E0B16, 0xE0182D], angle: 135.0 }
+}
+
+/// Is `name` one of the built-in gradients?
+fn builtin(name: str) -> bool {
+    for g in GRADIENTS {
+        if g == name { return true }
+    }
+    false
+}
+
+/// "#RRGGBB" (the "#" is optional) as 0xRRGGBB.
+pub fn parse_rgb(s: str) -> Option<u32> {
+    let t = std.text.trim(s)
+    let hex = if t.starts_with("#") { t[1..t.len()].clone() } else { t }
+    if hex.len() != 6 || hex.starts_with("+") { return .None }
+    let n = std.num.parse_u64_radix(hex, 16) ?? return .None
+    .Some(n.to_u32())
+}
+
+/// The gradient this backdrop asks for: a built-in one, or its own stops when there are at
+/// least two good colours.
+pub fn Backdrop.blend(b: Backdrop) -> Gradient {
+    if builtin(b.gradient) { return gradient(b.gradient) }
+    let stops: Vec<u32> = []
+    for s in b.stops {
+        if parse_rgb(s) is .Some(c) { stops.push(c) }
+    }
+    if stops.len() >= 2 { Gradient { stops, angle: b.angle } } else { gradient("vein") }
+}
+
+/// "16:9" -> 16/9. `None` for "auto", or anything that isn't a ratio between 1:5 and 5:1.
+fn ratio(aspect: str) -> Option<f64> {
+    let p = aspect.split(":")
+    if p.len() != 2 { return .None }
+    let a = std.num.parse_f64(std.text.trim(p[0])) ?? return .None
+    let b = std.num.parse_f64(std.text.trim(p[1])) ?? return .None
+    if a / b >= 0.2 && a / b <= 5.0 { .Some(a / b) } else { .None }
+}
+
+/// The nearest even number: I420 planes need even sizes and positions.
+fn near_even(x: f64) -> u64 {
+    (std.f64.round(x / 2.0) * 2.0).to_u64()
+}
+
+/// Where the content sits in the output canvas, in pixels (all even).
+@derive(Copy, Eq, Show)
+pub struct Place { cw: u64 = 0, ch: u64 = 0, x: u64 = 0, y: u64 = 0, w: u64 = 0, h: u64 = 0 }
+
+/// Sizes the output for a `sw`x`sh` recording. Without a backdrop the content is the canvas,
+/// at most `max_w` wide (0: the source's width). With one, the canvas comes first: its longer
+/// side is at most `max_w`, its shape is `aspect`, and the content is fitted inside the
+/// padding, centred, never larger than it was recorded.
+pub fn Backdrop.place(b: Backdrop, sw: u64, sh: u64, max_w: u64) -> Place {
+    let fw = sw.to_f64()
+    let fh = sh.to_f64()
+    if !b.enabled {
+        let width = if max_w == 0 || max_w > sw { fw } else { max_w.to_f64() }
+        let w = even(width).to_u64()
+        let h = even(width * fh / fw).to_u64()
+        return Place { cw: w, ch: h, w, h }
+    }
+    let a = fw / fh
+    let p = std.f64.clamp(b.padding, 0.0, 0.4)
+    // The canvas's width over its height: as asked, or what the content plus an equal margin
+    // on every side comes to.
+    let fixed = ratio(b.aspect)
+    let shape = fixed ?? (if a >= 1.0 { a * (1.0 - 2.0 * p) + 2.0 * p } else { 1.0 / ((1.0 - 2.0 * p) / a + 2.0 * p) })
+    // With the canvas 1 high: the margin, then the content's height inside it.
+    let margin = p * std.f64.min(shape, 1.0)
+    let inside = std.f64.min(1.0 - 2.0 * margin, (shape - 2.0 * margin) / a)
+    // The canvas's longer side: where the content would be full size (and a few pixels, so
+    // rounding can't shave it), unless the preset caps it sooner.
+    let full = fh * (1.0 + 4.0 / std.f64.min(fw, fh)) / inside * std.f64.max(shape, 1.0)
+    let long = if max_w > 0 { std.f64.min(max_w.to_f64(), full) } else { full }
+    let cw = if shape >= 1.0 { even(long).to_u64() } else { near_even(long * shape) }
+    let ch = if shape >= 1.0 { near_even(long / shape) } else { even(long).to_u64() }
+    let pad = near_even(p * std.num.min(cw, ch).to_f64())
+    let iw = cw.saturating_sub(2 * pad)
+    let ih = ch.saturating_sub(2 * pad)
+    // One side of the content fills the space inside the padding (but is never enlarged) and
+    // the other follows its shape.
+    let wide = if fixed is .Some(_) { iw.to_f64() <= ih.to_f64() * a } else { a >= 1.0 }
+    let w = sw & ~1
+    let h = sh & ~1
+    if wide {
+        w = std.num.min(w, iw)
+        h = std.num.min(h, near_even(w.to_f64() / a))
+    } else {
+        h = std.num.min(h, ih)
+        w = std.num.min(w, near_even(h.to_f64() * a))
+    }
+    w = std.num.max(w, 2)
+    h = std.num.max(h, 2)
+    // "auto" hugs the content, the same margin on every side; a given shape centres it.
+    if fixed is .None { return Place { cw: w + 2 * pad, ch: h + 2 * pad, x: pad, y: pad, w, h } }
+    let cw = std.num.max(cw, w)
+    let ch = std.num.max(ch, h)
+    Place { cw, ch, x: ((cw - w) / 2) & ~1, y: ((ch - h) / 2) & ~1, w, h }
+}
+
+/// How much of each pixel a rounded corner covers: the top-left `n`x`n` pixels of a rounded
+/// rectangle, 0 to 255, anti-aliased. The other three corners mirror it.
+pub struct Corner { n: u64 = 0, cov: Vec<u8> = [] }
+
+pub fn Corner.new(radius: f64) -> Corner {
+    let n = std.f64.ceil(radius).to_u64()
+    let cov = Vec.zeroed_u8(n * n)
+    for j in 0..n {
+        for i in 0..n {
+            // From the pixel's centre to the corner's circle centre at (radius, radius).
+            let dx = std.f64.max(radius - i.to_f64() - 0.5, 0.0)
+            let dy = std.f64.max(radius - j.to_f64() - 0.5, 0.0)
+            let inside = radius - std.f64.hypot(dx, dy) + 0.5
+            cov[j * n + i] = (std.f64.clamp(inside, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+        }
+    }
+    Corner { n, cov }
+}
+
+/// The coverage of pixel (i, j) of a `w`x`h` rounded rectangle.
+fn Corner.cover(c: Corner, i: u64, j: u64, w: u64, h: u64) -> u8 {
+    let x = std.num.min(i, w - 1 - i)
+    let y = std.num.min(j, h - 1 - j)
+    if x >= c.n || y >= c.n { 255 } else { c.cov[y * c.n + x] }
+}
+
+@derive(Copy, Eq, Show)
+struct Rgb { r: f64, g: f64, b: f64 }
+
+fn Rgb.of(c: u32) -> Rgb {
+    Rgb { r: ((c >> 16) & 255).to_f64(), g: ((c >> 8) & 255).to_f64(), b: (c & 255).to_f64() }
+}
+
+/// What fills the canvas: a picture covering it, or colours along a line (one for a flat
+/// colour). A pixel `dx` right or `dy` down is that much further along the line from `t0`.
+struct Paint {
+    stops: Vec<Rgb> = []
+    t0: f64 = 0.0
+    dx: f64 = 0.0
+    dy: f64 = 0.0
+    rgba: Vec<u8> = []
+    w: u64 = 0
+}
+
+fn Paint.flat(rgb: u32) -> Paint {
+    Paint { stops: [Rgb.of(rgb)] }
+}
+
+/// A gradient across a `w`x`h` canvas, running corner to corner as a CSS linear-gradient does.
+fn Paint.linear(g: Gradient, w: u64, h: u64) -> Paint {
+    let (s, c) = std.f64.sin_cos(g.angle * std.f64.PI / 180.0)
+    let len = std.f64.max(std.f64.abs(w.to_f64() * s) + std.f64.abs(h.to_f64() * c), 1.0)
+    let stops: Vec<Rgb> = []
+    for x in g.stops { stops.push(Rgb.of(x)) }
+    let t0 = 0.5 + ((0.5 - w.to_f64() / 2.0) * s - (0.5 - h.to_f64() / 2.0) * c) / len
+    Paint { stops, t0, dx: s / len, dy: -c / len }
+}
+
+fn Paint.at(p: Paint, x: u64, y: u64) -> Rgb {
+    if p.rgba.len() > 0 {
+        let i = (y * p.w + x) * 4
+        return Rgb { r: p.rgba[i].to_f64(), g: p.rgba[i + 1].to_f64(), b: p.rgba[i + 2].to_f64() }
+    }
+    let n = p.stops.len() - 1
+    if n == 0 { return p.stops[0] }
+    let t = std.f64.clamp(p.t0 + x.to_f64() * p.dx + y.to_f64() * p.dy, 0.0, 1.0) * n.to_f64()
+    let i = std.num.min(t.to_u64(), n - 1)
+    let k = t - i.to_f64()
+    let a = p.stops[i]
+    let b = p.stops[i + 1]
+    Rgb { r: a.r + (b.r - a.r) * k, g: a.g + (b.g - a.g) * k, b: a.b + (b.b - a.b) * k }
+}
+
+/// An 8x8 ordered dither: thresholds 0 to 63.
+priv const BAYER: [u8; 64] = [
+    0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58, 26,
+    12, 44, 4, 36, 14, 46, 6, 38, 60, 28, 52, 20, 62, 30, 54, 22,
+    3, 35, 11, 43, 1, 33, 9, 41, 51, 19, 59, 27, 49, 17, 57, 25,
+    15, 47, 7, 39, 13, 45, 5, 37, 63, 31, 55, 23, 61, 29, 53, 21,
+]
+
+/// Rounds `v` to a byte. With `dither`, pixels round up or down by where they are, so a slow
+/// ramp turns into a fine pattern instead of bands.
+fn quantise(v: f64, x: u64, y: u64, dither: bool) -> u8 {
+    let up = if dither { (BAYER[(y & 7) * 8 + (x & 7)].to_f64() + 0.5) / 64.0 } else { 0.5 }
+    std.f64.clamp(v + up, 0.0, 255.0).to_u8()
+}
+
+/// A backdrop made ready for one export: the canvas with the background and the content's
+/// shadow painted on it, and the coverage of the content's rounded corners on each plane.
+/// With no backdrop `bg` is empty and the content is the whole canvas.
+pub struct Backing {
+    at: Place = Place {}
+    bg: Frame = Frame.new(0, 0)
+    luma: Corner = Corner {}
+    chroma: Corner = Corner {}
+    /// What went wrong while preparing, for the user: a missing image, say.
+    note: str = ""
+}
+
+/// Paints the canvas for content placed at `at`: `paint` everywhere, darkened by the shadow of
+/// the content's rounded rectangle. `k` is output pixels per screen point.
+fn Backdrop.render(b: Backdrop, at: Place, k: f64, paint: Paint) -> Backing {
+    // At most half the shorter side, and a whole number of chroma pixels at that.
+    let radius = std.f64.clamp(b.radius * k, 0.0, (std.num.min(at.w, at.h) / 4 * 2).to_f64())
+    let luma = Corner.new(radius)
+    let cw = at.cw
+    let ch = at.ch
+
+    // The shadow: the content's shape, shifted, then blurred. Three box passes of radius r
+    // come to a Gaussian of sigma r, and a CSS blur radius is two sigmas.
+    let shade = Vec.zeroed_u8(cw * ch)
+    let s = b.shadow
+    let opacity = std.f64.clamp(s.opacity, 0.0, 1.0) / 255.0
+    if opacity > 0.0 {
+        let x0 = at.x.to_i64() + std.f64.round(s.x * k).to_i64()
+        let y0 = at.y.to_i64() + std.f64.round(s.y * k).to_i64()
+        for j in 0..at.h {
+            let y = y0 + j.to_i64()
+            if y < 0 || y >= ch.to_i64() { continue }
+            for i in 0..at.w {
+                let x = x0 + i.to_i64()
+                if x >= 0 && x < cw.to_i64() { shade[y.to_u64() * cw + x.to_u64()] = luma.cover(i, j, at.w, at.h) }
+            }
+        }
+        let r = std.f64.round(std.f64.max(s.size, 0.0) * k / 2.0).to_u64()
+        let reach = (3 * r + 1).to_i64()
+        let bx0 = std.num.clamp(x0 - reach, 0, cw.to_i64()).to_u64()
+        let by0 = std.num.clamp(y0 - reach, 0, ch.to_i64()).to_u64()
+        let bx1 = std.num.clamp(x0 + at.w.to_i64() + reach, 0, cw.to_i64()).to_u64()
+        let by1 = std.num.clamp(y0 + at.h.to_i64() + reach, 0, ch.to_i64()).to_u64()
+        blur_plane(mut shade, cw, bx0, by0, bx1, by1, r)
+    }
+
+    // Gradients are dithered everywhere, and anything is where the shadow fades over it.
+    let soft = paint.stops.len() > 1
+    let bg = Frame.new(cw, ch)
+    for cy in 0..ch / 2 {
+        for cx in 0..cw / 2 {
+            let sum = Rgb { r: 0.0, g: 0.0, b: 0.0 }
+            let dark: f64 = 0.0
+            for q in 0..4u64 {
+                let x = 2 * cx + q % 2
+                let y = 2 * cy + q / 2
+                let c = paint.at(x, y)
+                let a = shade[y * cw + x].to_f64() * opacity
+                let l = 16.0 + (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) * 219.0 / 255.0
+                bg.y[y * cw + x] = quantise(l + (16.0 - l) * a, x, y, soft || a > 0.0)
+                sum = Rgb { r: sum.r + c.r / 4.0, g: sum.g + c.g / 4.0, b: sum.b + c.b / 4.0 }
+                dark += a / 4.0
+            }
+            // The 2x2 block's chroma is its mean colour's, pulled to grey by the shadow.
+            let l = 0.2126 * sum.r + 0.7152 * sum.g + 0.0722 * sum.b
+            let keep = (1.0 - dark) * 224.0 / 255.0
+            let i = cy * (cw / 2) + cx
+            bg.u[i] = quantise(128.0 + (sum.b - l) / 1.8556 * keep, cx, cy, soft || dark > 0.0)
+            bg.v[i] = quantise(128.0 + (sum.r - l) / 1.5748 * keep, cx, cy, soft || dark > 0.0)
+        }
+    }
+    Backing { at, bg, luma, chroma: Corner.new(radius / 2.0) }
+}
+
+/// Gets the backdrop ready for an export whose content sits at `at` (from `place`). `k` is
+/// output pixels per screen point, for the radius and shadow. An image that can't be read
+/// falls back to the gradient and leaves a `note`, so the export still happens.
+pub fn Backdrop.prepare(b: Backdrop, at: Place, k: f64) -> Backing needs { Pics } {
+    if !b.enabled { return Backing { at } }
+    if b.kind == "image" {
+        let rgba = Vec.zeroed_u8(at.cw * at.ch * 4)
+        if Pics.load(std.bytes.of_str(b.image), at.cw.to_u32(), at.ch.to_u32(), mut rgba) == 0i32 {
+            return b.render(at, k, Paint { rgba, w: at.cw })
+        }
+        let back = b.render(at, k, Paint.linear(b.blend(), at.cw, at.ch))
+        back.note = "couldn't read the background image ${b.image}: used the ${b.gradient} gradient"
+        return back
+    }
+    if b.kind == "colour" { return b.render(at, k, Paint.flat(parse_rgb(b.colour) ?? FALLBACK)) }
+    b.render(at, k, Paint.linear(b.blend(), at.cw, at.ch))
+}
+
+/// Copies the `w`x`h` plane `src` into `dst` (rows `stride` wide) at (x, y), blending its
+/// corners by `c`. Only the corner pixels are worked out one by one.
+fn inset(src: [u8], w: u64, h: u64, mut dst: Vec<u8>, stride: u64, x: u64, y: u64, c: Corner) {
+    let n = c.n
+    for j in 0..h {
+        let s = j * w
+        let d = (y + j) * stride + x
+        // The row of the corner this row crosses: top rows read it downwards, bottom rows up.
+        let m = std.num.min(j, h - 1 - j)
+        if m >= n {
+            dst.copy_from_slice(d, src, s, w)
+            continue
+        }
+        dst.copy_from_slice(d + n, src, s + n, w - 2 * n)
+        for i in 0..n {
+            let a = c.cov[m * n + i].to_u64()
+            let l = d + i
+            let r = d + w - 1 - i
+            dst[l] = ((dst[l].to_u64() * (255 - a) + src[s + i].to_u64() * a + 127) / 255).to_u8()
+            dst[r] = ((dst[r].to_u64() * (255 - a) + src[s + w - 1 - i].to_u64() * a + 127) / 255).to_u8()
+        }
+    }
+}
+
+/// Puts this frame's rendered content onto the output canvas `out`: over a fresh copy of the
+/// backdrop, or as the whole picture when there's none.
+pub fn Frame.onto(f: Frame, mut out: Frame, k: Backing) {
+    if k.bg.w == 0 {
+        out.y.copy_from_slice(0, f.y, 0, f.y.len())
+        out.u.copy_from_slice(0, f.u, 0, f.u.len())
+        out.v.copy_from_slice(0, f.v, 0, f.v.len())
+        return
+    }
+    out.y.copy_from_slice(0, k.bg.y, 0, k.bg.y.len())
+    out.u.copy_from_slice(0, k.bg.u, 0, k.bg.u.len())
+    out.v.copy_from_slice(0, k.bg.v, 0, k.bg.v.len())
+    inset(f.y, f.w, f.h, mut out.y, out.w, k.at.x, k.at.y, k.luma)
+    inset(f.u, f.w / 2, f.h / 2, mut out.u, out.w / 2, k.at.x / 2, k.at.y / 2, k.chroma)
+    inset(f.v, f.w / 2, f.h / 2, mut out.v, out.w / 2, k.at.x / 2, k.at.y / 2, k.chroma)
+}
+
+// The Settings page.
+
+/// What the Settings page's background controls ask for.
+@derive(Copy, Eq, Show)
+pub enum BackdropEdit { Toggle, Next, Pad { i: u64 }, Image }
+
+/// Which style the Settings button shows: a built-in gradient's index, then the custom
+/// gradient, the colour and the image.
+fn Backdrop.style(b: Backdrop) -> u64 {
+    let n = GRADIENTS.len()
+    if b.kind == "image" { return n + 2 }
+    if b.kind == "colour" { return n + 1 }
+    for i in 0..n {
+        if GRADIENTS[i] == b.gradient { return i }
+    }
+    n
+}
+
+/// Moves to the next style: each built-in gradient, the custom gradient and colour from
+/// settings.json, then the image if one was chosen.
+pub fn Backdrop.next(mut b: Backdrop) {
+    let n = GRADIENTS.len()
+    let i = (b.style() + 1) % (if b.image.len() > 0 { n + 3 } else { n + 2 })
+    b.kind = if i == n + 2 { "image" } else if i == n + 1 { "colour" } else { "gradient" }
+    if i < n { b.gradient = GRADIENTS[i].clone() } else if i == n { b.gradient = "custom" }
+}
+
+/// The style's name for the Settings button.
+pub fn Backdrop.label(b: Backdrop) -> str {
+    if b.kind == "image" {
+        let parts = b.image.split("/")
+        return "Image ${clip(parts[parts.len() - 1], 28)}"
+    }
+    if b.kind == "colour" { return "Colour ${b.colour}" }
+    if builtin(b.gradient) { LABELS[b.style()].clone() } else { "Custom gradient" }
+}
+
+/// The `PADS` entry nearest this padding.
+fn Backdrop.pad(b: Backdrop) -> u64 {
+    let best: u64 = 0
+    for i in 0..PADS.len() {
+        if std.f64.abs(PADS[i] - b.padding) < std.f64.abs(PADS[best] - b.padding) { best = i }
+    }
+    best
+}
+
+/// The Settings page's background section.
+pub fn draw_backdrop_settings(a: App, mut v: ui.View<Msg>, head: ui.StyleId, muted: ui.StyleId) {
+    let b = a.settings.look.background
+    section(mut v, "s-bg", "photo.on.rectangle", "Background", "A backdrop behind the recording, with padding, rounded corners and a shadow.") { mut v =>
+        row_switch(mut v, "bg-on", "Background", "Colour, corners, shadow and shape are in settings.json", b.enabled, .Background { edit: .Toggle })
+        row_choice(mut v, "bg-style", "Style", "Six gradients, your own colours or a picture", b.label(), .Background { edit: .Next })
+        let pads: Vec<str> = ["Small", "Medium", "Large"]
+        row_segments(mut v, "bg-pad", "Padding", "Space around the recording", pads, b.pad()) { i => Msg.Background { edit: .Pad { i } } }
+        row_button(mut v, "bg-image", "Picture", if b.image.len() > 0 { clip(b.image, 48) } else { "Use an image of your own" }, "Choose…", .Background { edit: .Image })
+    }
+}
+
+/// Makes a Settings-page change to the backdrop and saves it in settings.json.
+pub fn edit_backdrop(mut a: App, edit: BackdropEdit) needs { Pics, std.sys.Fs, std.sys.Env } {
+    // Start from the file, so whatever was edited by hand since it was read is kept.
+    let (s, why) = load_settings()
+    if why.len() > 0 {
+        a.status = why
+        return
+    }
+    if s.hotkeys != a.settings.hotkeys { a.rekey = true }
+    a.settings = s
+    match edit {
+        .Toggle => a.settings.look.background.enabled = !a.settings.look.background.enabled
+        .Next => a.settings.look.background.next()
+        .Pad { i } => a.settings.look.background.padding = PADS[std.num.min(i, PADS.len() - 1)]
+        .Image => {
+            // The open panel holds the app until it closes: not while something's running.
+            if !(a.phase is .Idle) {
+                a.status = "Choose an image once the recording is finished"
+                return
+            }
+            let buf = Vec.zeroed_u8(4096)
+            let n = Pics.choose(mut buf)
+            if n == 0 { return }
+            let path = std.text.from_utf8_slice(buf.slice(0, n)) ?? ""
+            let probe = Vec.zeroed_u8(16 * 16 * 4)
+            if Pics.load(std.bytes.of_str(path), 16, 16, mut probe) != 0i32 {
+                a.status = "Can't read $path as an image"
+                return
+            }
+            a.settings.look.background.image = path
+            a.settings.look.background.kind = "image"
+            a.settings.look.background.enabled = true
+        }
+    }
+    std.sys.write_text(settings_path(), std.json.encode_pretty(a.settings)) catch {
+        std.sys.IoError { path, .. } => {
+            a.status = "can't write $path"
+            return
+        }
+    }
+    let b = a.settings.look.background
+    a.status = if b.enabled { "Background: ${b.label()} (in the next export)" } else { "Background off" }
+}
+
+test "without a backdrop the output is the content, as before" {
+    let b = Backdrop {}
+    assert b.place(2940, 1912, 1920) == Place { cw: 1920, ch: 1248, w: 1920, h: 1248 }
+    assert b.place(1280, 720, 1920) == Place { cw: 1280, ch: 720, w: 1280, h: 720 }
+    assert b.place(2940, 1912, 0) == Place { cw: 2940, ch: 1912, w: 2940, h: 1912 }
+}
+
+/// A placement is sound when every number is even and the content is inside the canvas.
+priv fn sound(p: Place) -> bool {
+    (p.cw | p.ch | p.x | p.y | p.w | p.h) & 1 == 0 && p.x + p.w <= p.cw && p.y + p.h <= p.ch
+}
+
+test "each aspect sizes the canvas within the preset and centres the content in the padding" {
+    let b = Backdrop { enabled: true }
+    // auto: the content's shape with the same margin on every side.
+    let auto = b.place(2940, 1912, 1920)
+    assert auto == Place { cw: 1920, ch: 1304, x: 78, y: 78, w: 1764, h: 1148 }
+    let sizes: Vec<(str, u64, u64)> = [("16:9", 1920, 1080), ("9:16", 1080, 1920), ("1:1", 1920, 1920), ("4:3", 1920, 1440), ("auto", 1920, 1304), ("nope", 1920, 1304)]
+    for (aspect, cw, ch) in sizes {
+        let p = Backdrop { enabled: true, aspect: aspect.clone() }.place(2940, 1912, 1920)
+        assert p.cw == cw && p.ch == ch && sound(p)
+        // The margin is 6% of the shorter side, give or take the rounding to even pixels.
+        let pad = std.num.min(cw, ch) * 6 / 100
+        assert std.num.min(p.x, p.y) + 3 >= pad && std.num.min(p.x, p.y) <= pad + 3
+        // Centred, and the recording keeps its shape.
+        assert p.cw - p.w - 2 * p.x <= 2 && p.ch - p.h - 2 * p.y <= 2
+        assert std.f64.abs(p.w.to_f64() / p.h.to_f64() - 2940.0 / 1912.0) < 0.01
+    }
+    // No padding at all: the canvas is the content again.
+    assert Backdrop { enabled: true, padding: 0.0 }.place(2940, 1912, 1920) == Place { cw: 1920, ch: 1248, w: 1920, h: 1248 }
+}
+
+test "the content is never enlarged: a small recording gets a small canvas" {
+    let p = Backdrop { enabled: true, aspect: "16:9" }.place(640, 400, 1920)
+    assert p.w == 640 && p.h == 400 && sound(p)
+    assert p.cw > 800 && p.cw < 830 && std.f64.abs(p.cw.to_f64() / p.ch.to_f64() - 16.0 / 9.0) < 0.01
+    let tall = Backdrop { enabled: true, aspect: "9:16" }.place(800, 1400, 1920)
+    assert tall.w == 800 && tall.h == 1400 && tall.ch < 1640 && sound(tall)
+    // Keeping the source's width keeps the content's pixels and grows the canvas around them.
+    assert Backdrop { enabled: true }.place(2940, 1912, 0) == Place { cw: 3200, ch: 2172, x: 130, y: 130, w: 2940, h: 1912 }
+}
+
+test "a corner's coverage is none outside the curve, all inside and partial on it" {
+    let c = Corner.new(12.0)
+    assert c.n == 12
+    assert c.cov[0] == 0 && c.cov[11 * 12 + 11] == 255
+    // On the diagonal the edge is 12 * (1 - 1/sqrt 2) = 3.51 pixels in: pixel 3 is cut by it.
+    assert c.cov[2 * 12 + 2] == 0 && c.cov[4 * 12 + 4] == 255
+    assert c.cov[3 * 12 + 3] > 40 && c.cov[3 * 12 + 3] < 215
+    // Where the curve meets the straight edges it has all but left the pixel.
+    assert c.cov[11] > 245 && c.cov[11 * 12] > 245
+    // All four corners of a rectangle mirror it; everything else is covered.
+    assert c.cover(0, 0, 40, 30) == 0 && c.cover(39, 0, 40, 30) == 0 && c.cover(0, 29, 40, 30) == 0 && c.cover(39, 29, 40, 30) == 0
+    assert c.cover(20, 0, 40, 30) == 255 && c.cover(3, 3, 40, 30) == c.cover(36, 26, 40, 30)
+    // The covered area is the square less the corner outside the quarter circle.
+    let area: u64 = 0
+    for x in c.cov { area += x.to_u64() }
+    let want = 144.0 - (144.0 - std.f64.PI * 144.0 / 4.0)
+    assert std.f64.abs(area.to_f64() / 255.0 - want) < 1.0
+    assert Corner.new(0.0).n == 0
+}
+
+test "colours parse from hex, with or without the hash" {
+    assert parse_rgb("#FF8000") == .Some(0xFF8000)
+    assert parse_rgb(" 1b1b1f ") == .Some(0x1B1B1F)
+    assert parse_rgb("#FFF") is .None && parse_rgb("#GG0000") is .None && parse_rgb("") is .None
+}
+
+test "a gradient runs from its first colour in one corner to its last in the opposite one" {
+    let g = Gradient { stops: [0xFF0000, 0x00FF00, 0x0000FF], angle: 135.0 }
+    let p = Paint.linear(g, 200, 100)
+    let first = p.at(0, 0)
+    let last = p.at(199, 99)
+    let mid = p.at(100, 50)
+    assert first.r > 250.0 && first.g < 5.0 && last.b > 250.0 && last.g < 5.0
+    assert mid.g > 250.0 && mid.r < 5.0
+    // 180 degrees runs straight down: rows are one colour.
+    let down = Paint.linear(Gradient { stops: [0x000000, 0xFFFFFF], angle: 180.0 }, 64, 64)
+    assert std.f64.abs(down.at(0, 10).r - down.at(63, 10).r) < 0.001 && down.at(0, 0).r < 3.0 && down.at(0, 63).r > 252.0
+    // Built-in names are known, and a custom gradient needs two good colours.
+    for name in GRADIENTS { assert name == "vein" || gradient(name) != gradient("vein") }
+    assert Backdrop { gradient: "custom", stops: ["#000000", "oops", "#FFFFFF"], angle: 90.0 }.blend() == Gradient { stops: [0x000000, 0xFFFFFF], angle: 90.0 }
+    assert Backdrop { gradient: "custom", stops: ["#000000"] }.blend() == gradient("vein")
+}
+
+test "a dithered ramp has no flat bands wider than the pattern, and a flat colour stays flat" {
+    // Any 8x8 block of a dithered value averages to it within a 64th: that's what keeps a
+    // slow ramp from stepping. Plain rounding would give 60 or 61.
+    for v in [60.0f64, 60.3, 60.5, 60.8] {
+        let sum: u64 = 0
+        for i in 0..64u64 { sum += quantise(v, 16 + i % 8, 40 + i / 8, true).to_u64() }
+        assert std.f64.abs(sum.to_f64() / 64.0 - v) < 0.02
+    }
+    assert quantise(63.4, 5, 9, false) == 63 && quantise(63.6, 2, 1, false) == 64
+    let flat = Backdrop { enabled: true, kind: "colour", colour: "#FF0000", shadow: Shadow { opacity: 0.0 } }
+    let at = flat.place(64, 48, 0)
+    let back = flat.render(at, 1.0, Paint.flat(0xFF0000))
+    let red = rgb_to_yuv(0xFF0000)
+    for y in back.bg.y { assert y == red.y }
+    for u in back.bg.u { assert u == red.u }
+    for v in back.bg.v { assert v == red.v }
+}
+
+test "content lands inside the padding with round corners, a shadow below and the background around" {
+    let b = Backdrop { enabled: true, kind: "colour", colour: "#FFFFFF", padding: 0.2, radius: 8.0, shadow: Shadow { size: 8.0, opacity: 0.5, x: 0.0, y: 6.0 } }
+    let at = b.place(96, 64, 0)
+    assert at == Place { cw: 140, ch: 108, x: 22, y: 22, w: 96, h: 64 }
+    let back = b.render(at, 1.0, Paint.flat(0xFFFFFF))
+    let f = Frame.new(at.w, at.h)
+    for i in 0..f.y.len() { f.y[i] = 100 }
+    for i in 0..f.u.len() { f.u[i] = 90 }
+    let out = Frame.new(at.cw, at.ch)
+    f.onto(mut out, back)
+    let w = at.cw
+    // Far corner of the canvas: plain background. Middle of the content: the content.
+    assert out.y[0] == 235 && out.u[0] == 128
+    assert out.y[(at.y + 32) * w + at.x + 48] == 100 && out.u[((at.y + 32) / 2) * (w / 2) + (at.x + 48) / 2] == 90
+    // The content's first and last pixels on a straight edge are content, exactly.
+    assert out.y[(at.y + 32) * w + at.x] == 100 && out.y[(at.y + 32) * w + at.x + at.w - 1] == 100
+    assert out.y[at.y * w + at.x + 48] == 100 && out.y[(at.y + at.h - 1) * w + at.x + 48] == 100
+    // Its very corner pixel is outside the curve: background (top), or shadowed background.
+    assert out.y[at.y * w + at.x] > 200
+    assert out.y[(at.y + 2) * w + at.x + 2] < out.y[at.y * w + at.x] && out.y[(at.y + 2) * w + at.x + 2] > 100
+    assert out.y[(at.y + 3) * w + at.x + 3] == 100
+    // Under the content the shadow darkens the background, fading with distance; none above.
+    let below = out.y[(at.y + at.h + 3) * w + at.x + 48]
+    let further = out.y[(at.y + at.h + 12) * w + at.x + 48]
+    assert below < 200 && further > below && out.y[(at.y - 12) * w + at.x + 48] == 235
+    // A radius past half the content makes a pill, on sizes whose chroma planes are odd too.
+    let pill = Backdrop { enabled: true, padding: 0.0, radius: 999.0, shadow: Shadow { opacity: 0.0 } }
+    let small = Place { cw: 98, ch: 66, w: 98, h: 66 }
+    let round = pill.render(small, 1.0, Paint.flat(0xFFFFFF))
+    assert round.luma.n == 32 && round.chroma.n == 16
+    let dot = Frame.new(98, 66)
+    let onto = Frame.new(98, 66)
+    dot.onto(mut onto, round)
+    assert onto.y[0] == 235 && onto.y[33 * 98 + 49] == 0 && onto.u[0] == 128
+    // A second frame starts from a clean backdrop: the old content doesn't linger.
+    let moved = Frame.new(at.w, at.h)
+    moved.onto(mut out, back)
+    assert out.y[(at.y + 32) * w + at.x + 48] == 0 && out.y[0] == 235 && out.y[(at.y + at.h + 3) * w + at.x + 48] == below
+}
+
+test "with no backdrop the frame is copied as it is" {
+    let f = Frame.new(8, 4)
+    for i in 0..f.y.len() { f.y[i] = i.to_u8() }
+    f.u[3] = 7
+    let out = Frame.new(8, 4)
+    f.onto(mut out, Backing {})
+    assert out.y == f.y && out.u == f.u && out.v == f.v
+}
+
+test "the Settings button goes through every built-in gradient, then what settings.json customises" {
+    let b = Backdrop {}
+    assert b.label() == "Vein" && b.pad() == 1
+    let seen: Vec<str> = []
+    for _ in 0..8 {
+        b.next()
+        seen.push(b.label())
+    }
+    assert seen == ["Ember", "Sunset", "Ocean", "Midnight", "Graphite", "Custom gradient", "Colour #1B1B1F", "Vein"]
+    // An image joins the round once one is chosen.
+    b.image = "/Users/me/Pictures/wall paper.jpg"
+    b.kind = "colour"
+    b.next()
+    assert b.kind == "image" && b.label() == "Image wall paper.jpg"
+    b.next()
+    assert b.kind == "gradient" && b.gradient == "vein"
+    assert Backdrop { padding: 0.09 }.pad() == 2 && Backdrop { padding: 0.0 }.pad() == 0
+}
+
+test "old settings load with the backdrop off, and every option reads back" {
+    let old: Settings = std.json.decode("{\"hotkeys\":{}}")?
+    assert old.look.background == Backdrop {}
+    let text = "{\"look\":{\"background\":{\"enabled\":true,\"kind\":\"colour\",\"colour\":\"#102030\",\"aspect\":\"16:9\",\"shadow\":{\"opacity\":0.2}}}}"
+    let s: Settings = std.json.decode(text)?
+    let b = s.look.background
+    assert b.enabled && b.kind == "colour" && b.colour == "#102030" && b.aspect == "16:9"
+    assert b.shadow.opacity == 0.2 && b.shadow.size == 36.0 && b.padding == 0.06
+}
+
+test "a Settings change is saved in settings.json, keeping what was edited there by hand" {
+    provide { std.sys.MemFs, std.sys.Env.Test, Pics } {
+        let a = App { rekey: false }
+        // Edited since the app read the file: a colour and another hotkey.
+        std.sys.Fs.make_dir_all(settings_dir())?
+        std.sys.write_text(settings_path(), "{\"hotkeys\":{\"record\":\"cmd+shift+2\"},\"look\":{\"background\":{\"colour\":\"#102030\"}}}")?
+        edit_backdrop(mut a, .Toggle)
+        edit_backdrop(mut a, .Next)
+        edit_backdrop(mut a, .Pad { i: 2 })
+        let s: Settings = std.json.decode(std.sys.Fs.read_text(settings_path())?)?
+        let b = s.look.background
+        assert b.enabled && b.gradient == "ember" && b.padding == 0.1 && b.colour == "#102030"
+        assert s.hotkeys.record == "cmd+shift+2" && a.rekey && a.settings == s
+        assert a.status == "Background: Ember (in the next export)"
+        // A file that doesn't parse is left as it is.
+        std.sys.write_text(settings_path(), "{oops")?
+        edit_backdrop(mut a, .Toggle)
+        assert std.sys.Fs.read_text(settings_path())? == "{oops" && a.settings == s
+    }
+}

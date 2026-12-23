@@ -1,0 +1,621 @@
+// The camera bubble: recorded beside the screen into DIR/camera.mp4, shown live in a floating
+// bubble that can be dragged and resized, and drawn into the video at export where the bubble
+// was at each moment (the timeline's `camera`). Capturing, the live bubble and decoding are in
+// `camera_mac.m`; where the bubble goes and how it's drawn (shape, border, shadow) are here.
+namespace vein
+
+/// The camera, in `camera_mac.m`.
+extern service Cam {
+    fn available() -> u32 = "vein_cam_available"
+    fn access() -> i32 = "vein_cam_access"
+    fn devices(mut out: [u8]) -> u64 = "vein_cam_devices"
+    fn open(device: [u8]) -> i32 = "vein_cam_open"
+    fn close() = "vein_cam_close"
+    fn record(path: [u8]) -> i32 = "vein_cam_record"
+    fn finish() -> i32 = "vein_cam_finish"
+    fn offset() -> f64 = "vein_cam_offset"
+    fn style(round: f64, mirror: u32, rgb: u32, border: f64) = "vein_cam_style"
+    fn show(x: f64, y: f64, w: f64, h: f64) = "vein_cam_show"
+    fn frame(mut out: [f64]) -> u32 = "vein_cam_frame"
+    fn drain(mut out: [f64]) -> u64 = "vein_cam_drain"
+    fn play_open(path: [u8], mut w: u32, mut h: u32) -> i32 = "vein_cam_play_open"
+    fn seek(t_us: i64) -> i32 = "vein_cam_play_seek"
+    fn since() -> f64 = "vein_cam_play_since"
+    fn scale(cx: i32, cy: i32, cw: i32, ch: i32, w: u32, h: u32, mut y: [u8], mut u: [u8], mut v: [u8]) -> i32 = "vein_cam_play_scale"
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum CamShape { Circle, Rounded, Rectangle }
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum CamCorner { TopLeft, TopRight, BottomLeft, BottomRight }
+
+/// How the camera bubble looks. The live bubble and the exported video both follow it, so a
+/// recording can be exported again with another shape, border or mirroring.
+@derive(std.Json, Eq, Show)
+pub struct CameraLook {
+    /// Record the camera and show it in the video.
+    enabled: bool = false
+    /// Which camera: "" is the default one, otherwise its name or part of it ("iPhone").
+    device: str = ""
+    shape: CamShape = .Circle
+    /// The bubble's height as a fraction of the video's height.
+    size: f64 = 0.22
+    /// The corner it starts in. Dragging the bubble while recording takes over from there.
+    position: CamCorner = .BottomRight
+    /// Its gap from the edges in that corner, as a fraction of the video's height.
+    margin: f64 = 0.04
+    /// Flip it left to right, the way a mirror shows you.
+    mirror: bool = true
+    /// Border width as a fraction of the bubble's height (0: none), and its colour.
+    border: f64 = 0.012
+    border_color: str = "#FFFFFF"
+    /// Corner radius of the rounded shape as a fraction of its height (the rectangle's is a
+    /// third of it; the circle is always round).
+    radius: f64 = 0.22
+    /// How dark its soft shadow is, 0 (none) to 1.
+    shadow: f64 = 0.35
+    /// Seconds to move the camera's picture against the screen and sound, for a camera whose
+    /// timing is off: positive shows it earlier, negative later.
+    sync: f64 = 0.0
+}
+
+/// The bubble from `t` seconds on: its centre and its height as fractions of the recording's
+/// width and height (`size` 0: hidden). It glides here from the placement before.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Placement { t: f64, x: f64, y: f64, size: f64 }
+
+/// What the camera did during a recording, in events.json. With no placements the bubble sits
+/// in the look's corner.
+@derive(std.Json, Eq, Show)
+pub struct CameraTrack {
+    /// Seconds into the recording at which camera.mp4 starts.
+    offset: f64 = 0.0
+    placements: Vec<Placement> = []
+}
+
+/// Seconds the bubble takes to glide to a new placement, and to grow in when the camera
+/// comes on.
+pub const CAM_MOVE: f64 = 0.3
+
+/// Logged frames closer together than this are thinned: a little faster than a 60 Hz drag.
+priv const CAM_STEP: f64 = 0.015
+
+/// The size presets: small, medium, large.
+priv const CAM_SIZES: [f64; 3] = [0.16, 0.22, 0.30]
+
+/// Numbers per logged frame from `Cam.drain`: time, x, y, w, h, shown.
+priv const CAM_LOG: u64 = 6
+
+/// Width over height.
+pub fn CamShape.aspect(s: CamShape) -> f64 {
+    if s is .Rectangle { 16.0 / 9.0 } else { 1.0 }
+}
+
+pub fn CamShape.label(s: CamShape) -> str {
+    match s {
+        .Circle => "Circle"
+        .Rounded => "Rounded square"
+        .Rectangle => "Rectangle"
+    }
+}
+
+pub fn CamCorner.label(c: CamCorner) -> str {
+    match c {
+        .TopLeft => "Top left"
+        .TopRight => "Top right"
+        .BottomLeft => "Bottom left"
+        .BottomRight => "Bottom right"
+    }
+}
+
+/// The corner radius as a fraction of the bubble's height.
+pub fn CameraLook.round(l: CameraLook) -> f64 {
+    let r = std.f64.clamp(l.radius, 0.0, 0.5)
+    match l.shape {
+        .Circle => 0.5
+        .Rounded => r
+        .Rectangle => r / 3.0
+    }
+}
+
+pub fn CameraLook.size_name(l: CameraLook) -> str {
+    if l.size == CAM_SIZES[0] { "Small" } else if l.size == CAM_SIZES[1] { "Medium" } else if l.size == CAM_SIZES[2] { "Large" } else { "Custom" }
+}
+
+/// "#RRGGBB" -> 0xRRGGBB; white when it isn't a colour.
+pub fn cam_rgb(s: str) -> u32 {
+    let hex = if s.starts_with("#") { s[1..s.len()].clone() } else { s.clone() }
+    if hex.len() != 6 { return 0xFFFFFF }
+    let n = std.num.parse_i64_radix(hex, 16) ?? -1
+    if n < 0 { 0xFFFFFF } else { n.to_u32() }
+}
+
+/// Where the bubble starts on a video `aspect` times as wide as it's high: in the look's
+/// corner, `margin` from the edges.
+pub fn CameraLook.home(l: CameraLook, aspect: f64) -> Placement {
+    let size = std.f64.clamp(l.size, 0.05, 1.0)
+    let w = size * l.shape.aspect() / aspect
+    let gap = l.margin / aspect
+    let left = l.position is .TopLeft || l.position is .BottomLeft
+    let top = l.position is .TopLeft || l.position is .TopRight
+    Placement {
+        t: 0.0
+        x: if left { gap + w / 2.0 } else { 1.0 - gap - w / 2.0 }
+        y: if top { l.margin + size / 2.0 } else { 1.0 - l.margin - size / 2.0 }
+        size
+    }
+}
+
+/// The bubble at `t`: the latest placement at or before it, glided into from the one before
+/// over `CAM_MOVE` seconds, or less when the next placement comes sooner (so a drag logged
+/// frame by frame plays back as it moved). `None` without placements.
+pub fn placement_at(ps: [Placement], t: f64) -> Option<Placement> {
+    if ps.len() == 0 { return .None }
+    let lo: u64 = 0
+    let hi = ps.len() - 1
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if ps[mid].t <= t { lo = mid } else { hi = mid - 1 }
+    }
+    let p = ps[lo]
+    if lo == 0 { return .Some(p) }
+    let from = ps[lo - 1]
+    let room = if lo + 1 < ps.len() { ps[lo + 1].t - p.t } else { CAM_MOVE }
+    let d = std.f64.min(CAM_MOVE, room)
+    let k = if d <= 0.0 { 1.0 } else { ease((t - p.t) / d) }
+    if k >= 1.0 { return .Some(Placement { t, x: p.x, y: p.y, size: p.size }) }
+    .Some(Placement { t, x: lerp(from.x, p.x, k), y: lerp(from.y, p.y, k), size: lerp(from.size, p.size, k) })
+}
+
+/// Adds the bubble's next logged frame. Frames from before the recording started collapse
+/// into where it started; frames closer than `CAM_STEP` apart replace each other.
+pub fn CameraTrack.add(mut tr: CameraTrack, p: Placement) {
+    if p.t <= 0.0 {
+        tr.placements.clear()
+        tr.placements.push(Placement { t: 0.0, x: p.x, y: p.y, size: p.size })
+        return
+    }
+    let n = tr.placements.len()
+    if n >= 2 && p.t - tr.placements[n - 2].t < CAM_STEP { tr.placements[n - 1] = p } else { tr.placements.push(p) }
+}
+
+/// The recorded area on screen, in points from the bottom-left of the main display (y goes
+/// up): its left and top edges and its size.
+@derive(Copy, Eq, Show)
+pub struct Stage { x: f64, top: f64, w: f64, h: f64 }
+
+/// The stage of a recording `w`×`h` points in size, from `Rec.area`'s numbers.
+pub fn Stage.of(area: [f64], w: f64, h: f64) -> Stage {
+    Stage { x: area[0] + area[4], top: area[1] + area[3] - area[5], w, h }
+}
+
+/// The bubble's frame on screen (x, y of its bottom-left corner, w, h) for a placement.
+pub fn Stage.frame(s: Stage, p: Placement, aspect: f64) -> Rect {
+    let h = p.size * s.h
+    let w = h * aspect
+    Rect { x: s.x + p.x * s.w - w / 2.0, y: s.top - p.y * s.h - h / 2.0, w, h }
+}
+
+/// The placement for the bubble's frame on screen at `t`.
+pub fn Stage.placement(s: Stage, t: f64, f: Rect, shown: bool) -> Placement {
+    Placement {
+        t
+        x: (f.x + f.w / 2.0 - s.x) / s.w
+        y: (s.top - f.y - f.h / 2.0) / s.h
+        size: if shown { f.h / s.h } else { 0.0 }
+    }
+}
+
+/// The whole main display as a stage, for the bubble before a recording.
+fn main_stage() -> Stage needs { Rec } {
+    let w: f64 = 0.0
+    let h: f64 = 0.0
+    Rec.screen_points(mut w, mut h)
+    Stage { x: 0.0, top: h, w, h }
+}
+
+/// Brings the live bubble up to date with the look: restyled, and put on screen where it
+/// last was, or in the look's corner of `s` the first time or when `home` is set.
+fn show_bubble(l: CameraLook, s: Stage, home: bool) needs { Cam } {
+    let f: Vec<f64> = Vec.filled(4, 0.0)
+    let on = Cam.frame(mut f) != 0
+    Cam.style(l.round(), if l.mirror { 1 } else { 0 }, cam_rgb(l.border_color), std.f64.max(l.border, 0.0))
+    // A new shape keeps the bubble's centre and height.
+    let w = f[3] * l.shape.aspect()
+    if home || f[3] == 0.0 {
+        let r = s.frame(l.home(s.w / s.h), l.shape.aspect())
+        Cam.show(r.x, r.y, r.w, r.h)
+    } else if !on || std.f64.abs(w - f[2]) > 0.5 {
+        Cam.show(f[0] + (f[2] - w) / 2.0, f[1], w, f[3])
+    }
+}
+
+/// Starts the camera for the recording in `dir`: it's written to `dir`/camera.mp4 and the
+/// bubble comes up. Nothing happens when the look has the camera off or there's none to use.
+pub fn camera_begin(dir: str, l: CameraLook) needs { Rec, Cam } {
+    if !l.enabled || Cam.open(std.bytes.of_str(l.device)) < 0i32 { return }
+    let _ = Cam.record(std.bytes.of_str(std.path.join(dir, "camera.mp4")))
+    show_bubble(l, main_stage(), false)
+}
+
+/// Ends the camera's part of a recording `w`×`h` points in size: closes camera.mp4, turns
+/// the camera off and returns when the file starts and where the bubble was.
+// ponytail: placements are measured against where a recorded window ended up; log the
+// window's position with each frame if moving it mid-recording matters.
+pub fn camera_end(w: f64, h: f64) -> CameraTrack needs { Rec, Cam } {
+    let tr = CameraTrack {}
+    let area: Vec<f64> = Vec.filled(6, 0.0)
+    Rec.area(mut area)
+    let s = Stage.of(area, w, h)
+    let buf: Vec<f64> = Vec.filled(CAM_LOG * 512, 0.0)
+    let more = true
+    while more {
+        let n = Cam.drain(mut buf)
+        for i in 0..n {
+            let at = i * CAM_LOG
+            let f = Rect { x: buf[at + 1], y: buf[at + 2], w: buf[at + 3], h: buf[at + 4] }
+            if w > 0.0 && h > 0.0 { tr.add(s.placement(buf[at], f, buf[at + 5] != 0.0)) }
+        }
+        more = n == buf.len() / CAM_LOG
+    }
+    let _ = Cam.finish()
+    tr.offset = Cam.offset()
+    Cam.close()
+    tr
+}
+
+/// What the camera's controls do.
+@derive(Copy, Eq, Show)
+pub enum CamAct { Toggle, Shape, Mirror, Corner, Size, Device, Tick }
+
+/// The camera's names, for the Settings page to step through.
+fn camera_names() -> Vec<str> needs { Cam } {
+    let buf = Vec.zeroed_u8(4096)
+    let n = Cam.devices(mut buf)
+    let out: Vec<str> = []
+    for l in (std.text.from_utf8_slice(buf.slice(0, n)) ?? "").lines() {
+        let parts = l.split("\t")
+        if parts.len() == 2 { out.push(parts[1].clone()) }
+    }
+    out
+}
+
+/// The entry after `now` in `names`, going round through "" (the default camera).
+pub fn next_camera(names: [str], now: str) -> str {
+    for i in 0..names.len() {
+        if names[i] == now { return if i + 1 < names.len() { names[i + 1].clone() } else { "" } }
+    }
+    if names.len() > 0 { names[0].clone() } else { "" }
+}
+
+/// Where the bubble can go right now: the recording once it's running, else the main display.
+fn stage_now(a: App) -> Stage needs { Rec } {
+    let tl = a.s.tl
+    if a.phase is .Recording && tl.width > 0.0 { Stage.of(a.area, tl.width / tl.scale, tl.height / tl.scale) } else { main_stage() }
+}
+
+/// Once a recording is running: a bubble left outside what's being recorded (another display,
+/// or beside the recorded window) hops into its corner of it.
+fn camera_enter(mut a: App) needs { Rec, Cam } {
+    if !(a.phase is .Recording) || a.s.tl.width == 0.0 { return }
+    a.cam_dir = a.s.dir.clone()
+    let f: Vec<f64> = Vec.filled(4, 0.0)
+    if Cam.frame(mut f) == 0 { return }
+    let s = stage_now(a)
+    let p = s.placement(0.0, Rect { x: f[0], y: f[1], w: f[2], h: f[3] }, true)
+    if p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0 { show_bubble(a.settings.look.camera, s, true) }
+}
+
+/// Handles the camera's controls: the toolbar button, the Settings page and the tick that
+/// places the bubble as a recording starts. Changes are saved to settings.json.
+pub fn camera_on(mut a: App, act: CamAct) needs { Rec, Cam, std.sys.Fs, std.sys.Env } {
+    let l = a.settings.look.camera.clone()
+    match act {
+        .Tick => {
+            camera_enter(mut a)
+            return
+        }
+        .Toggle => l.enabled = !l.enabled
+        .Mirror => l.mirror = !l.mirror
+        .Shape => l.shape = match l.shape {
+            .Circle => CamShape.Rounded
+            .Rounded => CamShape.Rectangle
+            .Rectangle => CamShape.Circle
+        }
+        .Corner => l.position = match l.position {
+            .BottomRight => CamCorner.BottomLeft
+            .BottomLeft => CamCorner.TopLeft
+            .TopLeft => CamCorner.TopRight
+            .TopRight => CamCorner.BottomRight
+        }
+        .Size => l.size = if l.size < CAM_SIZES[1] { CAM_SIZES[1] } else if l.size < CAM_SIZES[2] { CAM_SIZES[2] } else { CAM_SIZES[0] }
+        .Device => l.device = next_camera(camera_names(), l.device)
+    }
+    a.settings.look.camera = l.clone()
+    try {
+        std.sys.Fs.make_dir_all(settings_dir())?
+        std.sys.write_text(settings_path(), std.json.encode_pretty(a.settings))?
+    } catch { std.sys.IoError { path, .. } => a.status = "can't write $path" }
+    if !l.enabled {
+        // Off means off: the camera stops, though a file being recorded stays open for when
+        // it's switched back on.
+        Cam.close()
+        return
+    }
+    let f: Vec<f64> = Vec.filled(4, 0.0)
+    let shown = Cam.frame(mut f) != 0
+    if act is .Toggle || act is .Device {
+        if Cam.available() == 0 {
+            a.status = "No camera found"
+        } else if Cam.access() < 0i32 {
+            a.status = "Allow the camera for Vein in System Settings › Privacy & Security › Camera"
+        } else if a.phase is .Starting || a.phase is .Recording {
+            camera_begin(a.s.dir, l)
+        } else if act is .Toggle || shown {
+            // A preview, to place it before recording.
+            if Cam.open(std.bytes.of_str(l.device)) >= 0i32 { show_bubble(l, main_stage(), false) }
+        }
+    } else if shown {
+        show_bubble(l, stage_now(a), act is .Corner || act is .Size)
+    }
+}
+
+/// The camera's part of the Settings page.
+pub fn draw_camera_settings(l: CameraLook, mut v: ui.View<Msg>, head: ui.StyleId, muted: ui.StyleId) {
+    section(mut v, "s-cam", "web.camera", "Camera", "Your camera in a bubble. Drag it to move it; drag its edge, scroll or pinch to resize.") { mut v =>
+        row_switch(mut v, "cam-on", "Show the camera", "On while previewing and recording", l.enabled, .Camera { act: .Toggle })
+        row_switch(mut v, "cam-mirror", "Mirror it", "Like looking in a mirror", l.mirror, .Camera { act: .Mirror })
+        row_choice(mut v, "cam-shape", "Shape", "Circle, rounded square or 16:9", l.shape.label(), .Camera { act: .Shape })
+        row_choice(mut v, "cam-size", "Size", "You can also resize the bubble itself", l.size_name(), .Camera { act: .Size })
+        row_choice(mut v, "cam-corner", "Starts at", "Where the bubble first appears", l.position.label(), .Camera { act: .Corner })
+        row_choice(mut v, "cam-device", "Camera", "Border, shadow and corners are in settings.json", if l.device.len() == 0 { "Default" } else { clip(l.device, 28) }, .Camera { act: .Device })
+    }
+}
+
+/// The camera during an export: the recording's track, and the picture being drawn.
+pub struct CameraPlay {
+    on: bool = false
+    track: CameraTrack = CameraTrack {}
+    /// camera.mp4's frame size.
+    w: u32 = 0
+    h: u32 = 0
+    /// The camera's frame, cropped and scaled to the bubble.
+    y: Vec<u8> = []
+    u: Vec<u8> = []
+    v: Vec<u8> = []
+}
+
+/// Opens `dir`/camera.mp4 for an export. Without the file, or with the look's camera off,
+/// the export simply has no bubble.
+// ponytail: the decoder stays open until the next export opens one; close it from
+// Exporter.step's end if an idle file handle ever matters.
+pub fn CameraPlay.open(dir: str, track: CameraTrack, l: CameraLook) -> CameraPlay needs { Cam } {
+    let p = CameraPlay { track: track.clone() }
+    if !l.enabled { return p }
+    p.on = Cam.play_open(std.bytes.of_str(std.path.join(dir, "camera.mp4")), mut p.w, mut p.h) == 0i32
+    p
+}
+
+/// A box of pixels: the bubble on the canvas, or the part of the camera's frame that fills it.
+@derive(Copy, Eq, Show)
+pub struct Spot { x: u64, y: u64, w: u64, h: u64 }
+
+fn even_px(x: f64) -> u64 {
+    std.f64.max(std.f64.floor(x / 2.0), 0.0).to_u64() * 2
+}
+
+/// The bubble's pixels on a `w`×`h` canvas for a placement: whole even numbers (so its chroma
+/// lines up), no bigger than the canvas and kept inside it. `None` when it's too small to draw.
+pub fn bubble_spot(p: Placement, aspect: f64, w: u64, h: u64) -> Option<Spot> {
+    let cw = w.to_f64()
+    let ch = h.to_f64()
+    let bh = std.f64.min(std.f64.min(p.size * ch, ch), cw / aspect)
+    let sh = even_px(bh)
+    let sw = even_px(bh * aspect)
+    if sw < 8 || sh < 8 { return .None }
+    let x = std.f64.clamp(p.x * cw - sw.to_f64() / 2.0, 0.0, (w - sw).to_f64())
+    let y = std.f64.clamp(p.y * ch - sh.to_f64() / 2.0, 0.0, (h - sh).to_f64())
+    .Some(Spot { x: even_px(x + 1.0), y: even_px(y + 1.0), w: sw, h: sh })
+}
+
+/// The middle of a `w`×`h` camera frame that fills a `bw`×`bh` bubble without stretching.
+pub fn fill_crop(w: u64, h: u64, bw: u64, bh: u64) -> Spot {
+    let want = bw.to_f64() / bh.to_f64()
+    let cw = std.num.min(even_px(h.to_f64() * want + 0.5), w & ~1)
+    let ch = std.num.min(even_px(cw.to_f64() / want + 1.0), h & ~1)
+    Spot { x: ((w - cw) / 2) & ~1, y: ((h - ch) / 2) & ~1, w: cw, h: ch }
+}
+
+/// The bubble's outline in luma pixels: its centre, half its size, its corner radius and
+/// border width, and its shadow (how dark, how soft, how far below).
+priv struct Outline { cx: f64, cy: f64, hw: f64, hh: f64, r: f64, border: f64, shadow: f64, soft: f64, drop: f64 }
+
+/// Distance from a point (measured from the box's centre) to the outline of a box with round
+/// corners: negative inside.
+fn box_dist(dx: f64, dy: f64, hw: f64, hh: f64, r: f64) -> f64 {
+    let qx = std.f64.abs(dx) - (hw - r)
+    let qy = std.f64.abs(dy) - (hh - r)
+    if qx > 0.0 && qy > 0.0 { return std.f64.sqrt(qx * qx + qy * qy) - r }
+    std.f64.max(qx, qy) - r
+}
+
+/// Draws the bubble onto one plane `stride` wide: its shadow, then `src` (`at.w`×`at.h`, placed
+/// at `at`, all in this plane's pixels) inside the outline, with the border over its rim.
+/// `step` is how many luma pixels one of this plane's pixels spans (1 for luma, 2 for
+/// chroma); `ink` and `dark` are the border's and the shadow's values on this plane. Edges are
+/// anti-aliased by how much of each pixel the outline covers.
+priv fn paint_plane(mut dst: Vec<u8>, stride: u64, src: [u8], at: Spot, step: f64, o: Outline, ink: u8, dark: u8, mirror: bool) {
+    let rows = dst.len() / stride
+    let reach = ((o.soft + o.drop) / step).to_u64() + 2
+    let x0 = if at.x > reach { at.x - reach } else { 0 }
+    let y0 = if at.y > reach { at.y - reach } else { 0 }
+    let x1 = std.num.min(at.x + at.w + reach, stride)
+    let y1 = std.num.min(at.y + at.h + reach, rows)
+    for y in y0..y1 {
+        let dy = (y.to_f64() + 0.5) * step - o.cy
+        let sy = std.num.min(if y > at.y { y - at.y } else { 0 }, at.h - 1)
+        for x in x0..x1 {
+            let dx = (x.to_f64() + 0.5) * step - o.cx
+            let d = box_dist(dx, dy, o.hw, o.hh, o.r)
+            let cover = std.f64.clamp(0.5 - d / step, 0.0, 1.0)
+            let i = y * stride + x
+            if cover < 1.0 && o.shadow > 0.0 {
+                // The shadow is the same outline a little lower, fading out over `soft` pixels.
+                let far = box_dist(dx, dy - o.drop, o.hw, o.hh, o.r) / o.soft
+                if far < 1.0 { dst[i] = mix(dst[i], dark, o.shadow * (1.0 - ease(far + 0.35))) }
+            }
+            if cover > 0.0 {
+                let sx = std.num.min(if x > at.x { x - at.x } else { 0 }, at.w - 1)
+                let c = src[sy * at.w + (if mirror { at.w - 1 - sx } else { sx })]
+                let inside = std.f64.clamp(0.5 - (d + o.border) / step, 0.0, 1.0)
+                dst[i] = mix(dst[i], mix(ink, c, inside), cover)
+            }
+        }
+    }
+}
+
+/// Draws the camera bubble at `t` onto the output canvas.
+// ponytail: placements map to the whole canvas; map them to the content's box instead once
+// a background can pad the recording.
+pub fn Frame.camera(mut f: Frame, mut p: CameraPlay, l: CameraLook, t: f64) needs { Cam } {
+    if !p.on { return }
+    let at = t - p.track.offset + l.sync
+    // No bubble before the camera's first frame, or while it was switched off.
+    if at < 0.0 || Cam.seek((at * 1000000.0).to_i64()) < 0i32 { return }
+    let place = placement_at(p.track.placements, t) ?? l.home(f.w.to_f64() / f.h.to_f64())
+    // It grows in when the camera comes on, unless it was on before the recording started.
+    let on_since = Cam.since()
+    let grow = if on_since == 0.0 && p.track.offset <= 0.0 { 1.0 } else { ease((at - on_since) / CAM_MOVE) }
+    let grown = Placement { t, x: place.x, y: place.y, size: place.size * grow }
+    let s = bubble_spot(grown, l.shape.aspect(), f.w, f.h) ?? return
+    let crop = fill_crop(p.w.to_u64(), p.h.to_u64(), s.w, s.h)
+    if p.y.len() != s.w * s.h {
+        p.y = Vec.zeroed_u8(s.w * s.h)
+        p.u = Vec.zeroed_u8((s.w / 2) * (s.h / 2))
+        p.v = Vec.zeroed_u8((s.w / 2) * (s.h / 2))
+    }
+    let got = Cam.scale(crop.x.to_i32(), crop.y.to_i32(), crop.w.to_i32(), crop.h.to_i32(), s.w.to_u32(), s.h.to_u32(), mut p.y, mut p.u, mut p.v)
+    if got < 0i32 { return }
+    let h = s.h.to_f64()
+    let o = Outline {
+        cx: s.x.to_f64() + s.w.to_f64() / 2.0, cy: s.y.to_f64() + h / 2.0
+        hw: s.w.to_f64() / 2.0, hh: h / 2.0
+        r: l.round() * h, border: std.f64.max(l.border, 0.0) * h
+        shadow: std.f64.clamp(l.shadow, 0.0, 1.0), soft: 0.1 * h, drop: 0.035 * h
+    }
+    let ink = rgb_to_yuv(cam_rgb(l.border_color))
+    let half = Spot { x: s.x / 2, y: s.y / 2, w: s.w / 2, h: s.h / 2 }
+    paint_plane(mut f.y, f.w, p.y, s, 1.0, o, ink.y, 16, l.mirror)
+    paint_plane(mut f.u, f.w / 2, p.u, half, 2.0, o, ink.u, 128, l.mirror)
+    paint_plane(mut f.v, f.w / 2, p.v, half, 2.0, o, ink.v, 128, l.mirror)
+}
+
+test "the look's options all have defaults, so an old settings file still loads" {
+    let l: CameraLook = std.json.decode("{\"enabled\":true,\"shape\":\"Rounded\"}")?
+    assert l.enabled && l.shape == CamShape.Rounded && l.mirror && l.size == 0.22 && l.position == CamCorner.BottomRight
+    let tl: Timeline = std.json.decode("{\"width\":100,\"height\":50,\"scale\":2,\"duration\":1}")?
+    assert tl.width == 100.0 && tl.camera == CameraTrack {}
+}
+
+test "border colours read as #RRGGBB, and anything else is white" {
+    assert cam_rgb("#FF0000") == 0xFF0000
+    assert cam_rgb("00ff7f") == 0x00FF7F
+    assert cam_rgb("red") == 0xFFFFFF
+    assert cam_rgb("#12345") == 0xFFFFFF
+}
+
+test "the bubble starts in its corner, a margin from the edges" {
+    let l = CameraLook { size: 0.2, margin: 0.05 }
+    let p = l.home(2.0)
+    // On a 2:1 video a round bubble 0.2 high is 0.1 wide.
+    assert p == Placement { t: 0.0, x: 1.0 - 0.025 - 0.05, y: 1.0 - 0.05 - 0.1, size: 0.2 }
+    let tl = CameraLook { size: 0.2, margin: 0.05, position: .TopLeft, shape: .Rectangle }.home(2.0)
+    assert tl.y == 0.05 + 0.1 && tl.x > 0.11 && tl.x < 0.12
+}
+
+test "the bubble glides between placements, and a drag plays back as it was" {
+    let ps = [
+        Placement { t: 0.0, x: 0.8, y: 0.8, size: 0.2 },
+        Placement { t: 2.0, x: 0.2, y: 0.8, size: 0.2 },
+        Placement { t: 5.0, x: 0.2, y: 0.4, size: 0.2 },
+        Placement { t: 5.1, x: 0.2, y: 0.2, size: 0.0 },
+    ]
+    assert placement_at([], 1.0) is .None
+    let hold = placement_at(ps, 1.9) ?? ps[3]
+    assert hold.x == 0.8
+    let mid = placement_at(ps, 2.0 + CAM_MOVE / 2.0) ?? ps[3]
+    assert std.f64.abs(mid.x - 0.5) < 0.000001 && mid.y == 0.8
+    let there = placement_at(ps, 3.0) ?? ps[3]
+    assert there.x == 0.2
+    // The next placement comes 0.1 s later, so this glide takes 0.1 s, not CAM_MOVE.
+    let quick = placement_at(ps, 5.05) ?? ps[3]
+    assert std.f64.abs(quick.y - 0.6) < 0.000001
+    // Hidden: it shrinks away.
+    let gone = placement_at(ps, 9.0) ?? ps[0]
+    assert gone.size == 0.0 && gone.y == 0.2
+}
+
+test "logged frames become placements: early ones collapse, close ones are thinned" {
+    let tr = CameraTrack {}
+    tr.add(Placement { t: -0.4, x: 0.1, y: 0.1, size: 0.2 })
+    tr.add(Placement { t: -0.1, x: 0.5, y: 0.5, size: 0.2 })
+    assert tr.placements == [Placement { t: 0.0, x: 0.5, y: 0.5, size: 0.2 }]
+    tr.add(Placement { t: 1.0, x: 0.6, y: 0.5, size: 0.2 })
+    tr.add(Placement { t: 1.004, x: 0.61, y: 0.5, size: 0.2 })
+    tr.add(Placement { t: 1.008, x: 0.62, y: 0.5, size: 0.2 })
+    tr.add(Placement { t: 1.02, x: 0.65, y: 0.5, size: 0.2 })
+    assert tr.placements.len() == 4
+    assert tr.placements[2].x == 0.62 && tr.placements[3].x == 0.65
+}
+
+test "screen frames and placements convert both ways, for a window on a second display" {
+    // A display 1000 points to the right, 200 up; the recorded window is 100, 50 inside it.
+    let area: Vec<f64> = [1000.0, 200.0, 1600.0, 900.0, 100.0, 50.0]
+    let s = Stage.of(area, 800.0, 400.0)
+    assert s == Stage { x: 1100.0, top: 1050.0, w: 800.0, h: 400.0 }
+    let p = Placement { t: 3.0, x: 0.75, y: 0.25, size: 0.5 }
+    let f = s.frame(p, 1.0)
+    assert f == Rect { x: 1600.0, y: 850.0, w: 200.0, h: 200.0 }
+    assert s.placement(3.0, f, true) == p
+    assert s.placement(3.0, f, false).size == 0.0
+    assert s.frame(p, 2.0).w == 400.0
+}
+
+test "the bubble lands on even pixels inside the canvas, and the camera fills it uncropped where it can" {
+    assert bubble_spot(Placement { t: 0.0, x: 0.5, y: 0.5, size: 0.25 }, 1.0, 1920, 1080) == .Some(Spot { x: 826, y: 406, w: 270, h: 270 })
+    // Dragged off the bottom-right corner: it stays whole.
+    assert bubble_spot(Placement { t: 0.0, x: 1.2, y: 0.99, size: 0.25 }, 1.0, 1920, 1080) == .Some(Spot { x: 1650, y: 810, w: 270, h: 270 })
+    assert bubble_spot(Placement { t: 0.0, x: 0.5, y: 0.5, size: 0.0 }, 1.0, 1920, 1080) is .None
+    // Bigger than the canvas: as big as fits.
+    assert bubble_spot(Placement { t: 0.0, x: 0.5, y: 0.5, size: 3.0 }, 2.0, 400, 400) == .Some(Spot { x: 0, y: 100, w: 400, h: 200 })
+    assert fill_crop(1280, 720, 300, 300) == Spot { x: 280, y: 0, w: 720, h: 720 }
+    assert fill_crop(1280, 720, 320, 180) == Spot { x: 0, y: 0, w: 1280, h: 720 }
+    assert fill_crop(640, 480, 320, 180) == Spot { x: 0, y: 60, w: 640, h: 360 }
+}
+
+test "the outline is round where it should be, and painting follows it" {
+    // A circle of radius 10: the centre is 10 inside, a corner of its box is outside.
+    assert box_dist(0.0, 0.0, 10.0, 10.0, 10.0) == -10.0
+    assert box_dist(9.0, 9.0, 10.0, 10.0, 10.0) > 2.0
+    // A square with small corners reaches further into its box's corner.
+    assert box_dist(9.0, 9.0, 10.0, 10.0, 2.0) < 0.0
+    let dst: Vec<u8> = Vec.filled(40 * 40, 100)
+    let src: Vec<u8> = Vec.filled(20 * 20, 200)
+    // Mirroring: the picture's left column is marked.
+    for row in 0..20u64 { src[row * 20] = 50 }
+    let o = Outline { cx: 20.0, cy: 20.0, hw: 10.0, hh: 10.0, r: 10.0, border: 2.0, shadow: 0.0, soft: 2.0, drop: 1.0 }
+    paint_plane(mut dst, 40, src, Spot { x: 10, y: 10, w: 20, h: 20 }, 1.0, o, 235, 16, true)
+    assert dst[20 * 40 + 20] == 200      // the camera in the middle
+    assert dst[20 * 40 + 11] == 235      // the border on the rim
+    assert dst[10 * 40 + 10] == 100      // the box's corner is outside the circle
+    let edge = dst[20 * 40 + 10]         // the rim's outermost pixel is partly covered
+    assert edge > 200 && edge < 235
+    let plain: Vec<u8> = Vec.filled(40 * 40, 100)
+    let flat = Outline { cx: 20.0, cy: 20.0, hw: 10.0, hh: 10.0, r: 0.0, border: 0.0, shadow: 0.5, soft: 4.0, drop: 2.0 }
+    paint_plane(mut plain, 40, src, Spot { x: 10, y: 10, w: 20, h: 20 }, 1.0, flat, 235, 16, true)
+    assert plain[20 * 40 + 29] == 50     // mirrored: the marked column is now the last
+    assert plain[20 * 40 + 10] == 200
+    assert plain[31 * 40 + 20] < 100     // the shadow, just below
+    assert plain[20 * 40 + 38] == 100    // and nothing far away
+}

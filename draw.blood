@@ -1,0 +1,162 @@
+namespace vein
+
+/// One output frame as I420 planes: full-size luma, half-size chroma (BT.709, limited range).
+pub struct Frame { w: u64, h: u64, y: Vec<u8>, u: Vec<u8>, v: Vec<u8> }
+
+@derive(Copy, Eq, Show)
+pub struct Point { x: f64, y: f64 }
+
+priv const WHITE: u8 = 235
+priv const BLACK: u8 = 16
+priv const NEUTRAL: u8 = 128
+
+pub fn Frame.new(w: u64, h: u64) -> Frame {
+    let c = (w / 2) * (h / 2)
+    Frame { w, h, y: Vec.zeroed_u8(w * h), u: Vec.filled(c, NEUTRAL), v: Vec.filled(c, NEUTRAL) }
+}
+
+/// The arrow cursor in screen points, tip at (0, 0).
+pub fn arrow() -> Vec<Point> {
+    [
+        Point { x: 0.0, y: 0.0 }, Point { x: 0.0, y: 16.5 }, Point { x: 4.2, y: 12.6 },
+        Point { x: 6.8, y: 18.6 }, Point { x: 9.1, y: 17.6 }, Point { x: 6.6, y: 11.7 },
+        Point { x: 12.0, y: 11.7 },
+    ]
+}
+
+fn mix(a: u8, b: u8, k: f64) -> u8 {
+    let x = a.to_f64() + (b.to_f64() - a.to_f64()) * k
+    std.f64.clamp(x + 0.5, 0.0, 255.0).to_u8()
+}
+
+fn px(x: f64, max: u64) -> u64 {
+    std.f64.clamp(x, 0.0, max.to_f64()).to_u64()
+}
+
+/// Box-blurs the first `n` values of `line` with radius `r`, clamping the window at the ends.
+fn box_line(mut line: Vec<u8>, n: u64, r: u64, mut sums: Vec<u64>) {
+    sums[0] = 0
+    for i in 0..n { sums[i + 1] = sums[i] + line[i].to_u64() }
+    for i in 0..n {
+        let lo = if i > r { i - r } else { 0 }
+        let hi = std.num.min(n, i + r + 1)
+        line[i] = ((sums[hi] - sums[lo]) / (hi - lo)).to_u8()
+    }
+}
+
+/// Blurs the box [x0, x1) x [y0, y1) of a `stride`-wide plane in place. Three box passes each
+/// way approximate a Gaussian, strong enough that text under it can't be read back.
+pub fn blur_plane(mut p: Vec<u8>, stride: u64, x0: u64, y0: u64, x1: u64, y1: u64, radius: u64) {
+    if x1 <= x0 || y1 <= y0 || radius == 0 { return }
+    let n = std.num.max(x1 - x0, y1 - y0)
+    let line = Vec.zeroed_u8(n)
+    let sums: Vec<u64> = Vec.filled(n + 1, 0)
+    for _ in 0..3 {
+        for y in y0..y1 {
+            for i in 0..(x1 - x0) { line[i] = p[y * stride + x0 + i] }
+            box_line(mut line, x1 - x0, radius, mut sums)
+            for i in 0..(x1 - x0) { p[y * stride + x0 + i] = line[i] }
+        }
+        for x in x0..x1 {
+            for i in 0..(y1 - y0) { line[i] = p[(y0 + i) * stride + x] }
+            box_line(mut line, y1 - y0, radius, mut sums)
+            for i in 0..(y1 - y0) { p[(y0 + i) * stride + x] = line[i] }
+        }
+    }
+}
+
+/// Blurs `r` (output pixels) on every plane.
+pub fn Frame.blur(mut f: Frame, r: Rect) {
+    let x0 = px(r.x, f.w) & ~1
+    let y0 = px(r.y, f.h) & ~1
+    let x1 = px(r.x + r.w, f.w) & ~1
+    let y1 = px(r.y + r.h, f.h) & ~1
+    if y1 <= y0 || x1 <= x0 { return }
+    let radius = std.num.clamp((y1 - y0) / 3, 4, 40)
+    blur_plane(mut f.y, f.w, x0, y0, x1, y1, radius)
+    blur_plane(mut f.u, f.w / 2, x0 / 2, y0 / 2, x1 / 2, y1 / 2, radius / 2)
+    blur_plane(mut f.v, f.w / 2, x0 / 2, y0 / 2, x1 / 2, y1 / 2, radius / 2)
+}
+
+/// Even-odd test: is (x, y) inside the polygon?
+fn inside(poly: [Point], x: f64, y: f64) -> bool {
+    let n = poly.len()
+    let hit = false
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + 1) % n]
+        if (a.y > y) != (b.y > y) && x < a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y) { hit = !hit }
+    }
+    hit
+}
+
+/// Distance from (x, y) to the polygon's outline.
+fn edge_dist(poly: [Point], x: f64, y: f64) -> f64 {
+    let n = poly.len()
+    let best = std.f64.MAX
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + 1) % n]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let k = std.f64.clamp(((x - a.x) * dx + (y - a.y) * dy) / (dx * dx + dy * dy), 0.0, 1.0)
+        let ex = a.x + k * dx - x
+        let ey = a.y + k * dy - y
+        best = std.f64.min(best, std.f64.sqrt(ex * ex + ey * ey))
+    }
+    best
+}
+
+/// Draws the arrow on one `w`-wide plane, tip at (x, y), `size` of the plane's pixels per
+/// screen point: `fill` with a one-point `line` outline round it, faded by `alpha`. Each pixel
+/// is covered by how far its centre is from the arrow's edge, so the cursor is smooth at any
+/// size and any fraction of a pixel.
+fn arrow_on(mut p: Vec<u8>, w: u64, poly: [Point], x: f64, y: f64, size: f64, fill: u8, line: u8, alpha: f64) {
+    if w == 0 { return }
+    let stroke = 1.0
+    for py in px(y - 2.0 * size, p.len() / w)..px(y + 21.0 * size, p.len() / w) {
+        for qx in px(x - 2.0 * size, w)..px(x + 14.0 * size, w) {
+            let ux = (qx.to_f64() + 0.5 - x) / size
+            let uy = (py.to_f64() + 0.5 - y) / size
+            // Points from the arrow's edge, negative inside it.
+            let d = edge_dist(poly, ux, uy) * (if inside(poly, ux, uy) { -1.0 } else { 1.0 })
+            let all = std.f64.clamp(0.5 - (d - stroke) * size, 0.0, 1.0)
+            if all <= 0.0 { continue }
+            let k = std.f64.clamp(0.5 - d * size, 0.0, 1.0) / all
+            p[py * w + qx] = mix(p[py * w + qx], mix(line, fill, k), all * alpha)
+        }
+    }
+}
+
+/// Draws the arrow cursor with its tip at (x, y) output pixels, `size` output pixels per screen
+/// point: `fill` with a one-point `line` outline round it, the whole thing faded by `alpha`.
+/// The colour planes are half the size, so they get an arrow half as big.
+pub fn Frame.cursor(mut f: Frame, poly: [Point], x: f64, y: f64, size: f64, fill: Yuv = Yuv { y: WHITE, u: NEUTRAL, v: NEUTRAL }, line: Yuv = Yuv { y: BLACK, u: NEUTRAL, v: NEUTRAL }, alpha: f64 = 1.0) {
+    if size <= 0.0 || alpha <= 0.0 { return }
+    arrow_on(mut f.y, f.w, poly, x, y, size, fill.y, line.y, alpha)
+    arrow_on(mut f.u, f.w / 2, poly, x / 2.0, y / 2.0, size / 2.0, fill.u, line.u, alpha)
+    arrow_on(mut f.v, f.w / 2, poly, x / 2.0, y / 2.0, size / 2.0, fill.v, line.v, alpha)
+}
+
+test "blur keeps flat areas flat and leaves pixels outside the box alone" {
+    let f = Frame.new(64, 64)
+    for i in 0..f.y.len() { f.y[i] = if (i / 8) % 2 == 0 { 200 } else { 20 } }
+    let before = f.y.clone()
+    f.blur(Rect { x: 16.0, y: 16.0, w: 32.0, h: 32.0 })
+    assert f.y[0] == before[0] && f.y[15 * 64 + 15] == before[15 * 64 + 15]
+    // Stripes 8 px wide inside the box average out to mid grey.
+    let mid = f.y[32 * 64 + 32].to_u64()
+    assert mid > 90 && mid < 130
+    let flat = Frame.new(32, 32)
+    flat.blur(Rect { x: 0.0, y: 0.0, w: 32.0, h: 32.0 })
+    assert flat.y[16 * 32 + 16] == 0 && flat.u[40] == 128
+}
+
+test "the cursor is white inside with a black outline, and nothing far away" {
+    let f = Frame.new(64, 64)
+    for i in 0..f.y.len() { f.y[i] = 128 }
+    f.cursor(arrow(), 10.0, 10.0, 2.0)
+    assert f.y[(10 + 20) * 64 + 10 + 4] == WHITE
+    assert f.y[20 * 64 + 8] == BLACK
+    assert f.y[60 * 64 + 60] == 128
+}
