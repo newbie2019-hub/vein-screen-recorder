@@ -16,6 +16,7 @@
 __asm__(".linker_option \"-framework\", \"Carbon\"");
 
 double vein_rec_now(void);  // capture_mac.m: seconds since the video started
+uint32_t vein_rec_paused(void);
 int32_t vein_rec_state(void);
 
 // One event is RAW doubles here: t, kind (0 down, 1 up, 2 modifiers changed), key code,
@@ -60,6 +61,7 @@ static CGEventRef on_key(CGEventTapProxy proxy, CGEventType type, CGEventRef e, 
         else if (n >= 1) typed = ch[0];
     }
     // The event's own time (nanoseconds on the host clock), not when this callback got to run.
+    if (vein_rec_paused()) return e;  // nothing is kept while paused
     double lag = host_now() - (double)CGEventGetTimestamp(e) / 1e9;
     if (!(lag >= 0 && lag < 1)) lag = 0;
     os_unfair_lock_lock(&g_lock);

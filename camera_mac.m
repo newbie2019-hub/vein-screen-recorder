@@ -19,6 +19,9 @@
 #include <string.h>
 
 double vein_rec_now(void);  // capture_mac.m: seconds since the screen recording started
+uint32_t vein_rec_paused(void);
+double vein_rec_paused_for(void);
+static double g_offset;  // vein_cam_offset, worked out at the file's first frame
 
 static double host_now(void) { return CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())); }
 
@@ -96,8 +99,16 @@ static BOOL is_black(CVImageBufferRef img) {
     // WARMUP frames at most in case the lens is covered.
     if (_warm < WARMUP && is_black(img)) { _warm++; return; }
     _warm = WARMUP;
-    if (!g_path) return;
+    if (!g_path || vein_rec_paused()) return;
     CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
+    // After a pause, later frames move back by the paused time, so the file has no gap.
+    double gap = vein_rec_paused_for();
+    CMSampleBufferRef shifted = NULL;
+    if (gap > 0 && g_writer) {
+        CMSampleTimingInfo ti = { .duration = CMSampleBufferGetDuration(sb), .decodeTimeStamp = kCMTimeInvalid,
+                                  .presentationTimeStamp = CMTimeSubtract(pts, CMTimeMakeWithSeconds(gap, 1000000)) };
+        if (CMSampleBufferCreateCopyWithNewTiming(NULL, sb, 1, &ti, &shifted) == noErr) sb = shifted;
+    }
     if (!g_writer) {
         // The file starts with the first frame after vein_cam_record(): that frame's shape, no
         // more than MAX_H high (the session's preset doesn't make every camera deliver that).
@@ -131,8 +142,10 @@ static BOOL is_black(CVImageBufferRef img) {
         CMClockRef clock = self.session.synchronizationClock;
         CMClockRef host = CMClockGetHostTimeClock();
         g_first = CMTimeGetSeconds(clock ? CMSyncConvertTime(pts, clock, host) : pts);
+        g_offset = g_first - (host_now() - vein_rec_now());
     }
     if (g_input.readyForMoreMediaData && [g_input appendSampleBuffer:sb]) g_frames++;
+    if (shifted) CFRelease(shifted);
 }
 @end
 
@@ -278,13 +291,13 @@ int32_t vein_cam_finish(void) {
 // Seconds into the screen recording at which the camera file's first frame was taken
 // (negative when the camera was already running as the recording started); 0 with no frames.
 double vein_cam_offset(void) {
-    return g_first < 0 ? 0 : g_first - (host_now() - vein_rec_now());
+    return g_first < 0 ? 0 : g_offset;
 }
 
 // ---- The bubble ----
 
 static void log_frame(void) {
-    if (!g_logging || !g_panel) return;
+    if (!g_logging || !g_panel || vein_rec_paused()) return;
     if (g_log_len + LOG > g_log_cap) {
         size_t cap = g_log_cap ? g_log_cap * 2 : 1024 * LOG;
         double *n = realloc(g_log, cap * sizeof *n);
@@ -294,7 +307,7 @@ static void log_frame(void) {
     }
     NSRect f = g_panel.frame;
     double *s = g_log + g_log_len;
-    s[0] = host_now();
+    s[0] = vein_rec_now();  // recording time now, so a later pause doesn't move it
     s[1] = f.origin.x;
     s[2] = f.origin.y;
     s[3] = f.size.width;
@@ -561,11 +574,9 @@ uint32_t vein_cam_frame(double *out, uint64_t cap) {
 // screen recording started, x, y, w, h (as in vein_cam_show) and 1 when it was on screen.
 // Logging runs from vein_cam_record() to vein_cam_finish(). Returns how many it wrote.
 uint64_t vein_cam_drain(double *out, uint64_t cap) {
-    double t0 = host_now() - vein_rec_now();
     uint64_t n = 0;
     for (; n < cap / LOG && g_log_read < g_log_len; n++, g_log_read += LOG) {
         memcpy(out + n * LOG, g_log + g_log_read, LOG * sizeof *out);
-        out[n * LOG] -= t0;
     }
     if (g_log_read == g_log_len) g_log_read = g_log_len = 0;
     return n;

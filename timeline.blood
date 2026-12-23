@@ -98,7 +98,9 @@ pub fn smoothed(samples: [Cursor], t: f64) -> Option<Cursor> {
 
 /// Where zoom `z` looks at `t`: its size, centred on the mouse, kept inside the frame.
 pub fn zoom_target(tl: Timeline, z: Span, t: f64) -> Rect {
-    let c = smoothed(tl.cursor, t) ?? Cursor { t, x: z.at.x + z.at.w / 2.0, y: z.at.y + z.at.h / 2.0, down: false }
+    // Centred on `t` (the lens's average), so the zoom keeps up with the mouse instead of
+    // trailing it by half the window.
+    let c = lens_focus(tl, z, t)
     fit_aspect(Rect { x: c.x - z.at.w / 2.0, y: c.y - z.at.h / 2.0, w: z.at.w, h: z.at.h }, tl.width, tl.height)
 }
 

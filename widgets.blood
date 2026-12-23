@@ -87,15 +87,30 @@ pub fn rule(mut v: ui.View<Msg>, key: str, down: bool) {
     if down { v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: st }) } else { v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style: st }) }
 }
 
+/// A springy curve for things that move a little (switch knobs, highlights).
+pub const BOUNCE: ui.Transition = ui.Transition.Curve(ui.motion.Spring { duration: 0.38, bounce: 0.28 })
+
+/// The selection's backing, filling its parent. Tagged `tag`, it glides from the old selection
+/// to the new one instead of jumping.
+pub fn glide_sel(mut v: ui.View<Msg>, key: str, tag: str, st: ui.StyleId) {
+    v.rect(key, ui.Box { w: .Fill, h: .Fill, style: st })
+    v.shared(tag)
+}
+
+/// Fading and rising in when shown: pages, tabs and new items.
+pub fn arrive(mut v: ui.View<Msg>, rise: f32) -> ui.StyleId {
+    v.style(ui.Style { fade_enter: true, enter_dy: rise, animate: true })
+}
+
 /// A red pill switch.
 pub fn pill(mut v: ui.View<Msg>, key: str, on: bool, msg: Msg) {
     let p = pal()
     let track = v.style(ui.Style {
         corners: .Capsule, bg: .Some(if on { p.red } else { ui.Color.srgb(58, 58, 64, 1.0) }), pad: ui.Insets.all(2.0), animate: true
     })
-    let knob = v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.srgb(255, 255, 255, 1.0)), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.35, animate: true })
+    let knob = v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.srgb(255, 255, 255, 1.0)), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.35, animate: true, transition: BOUNCE })
     v.row(key, ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: if on { .End } else { .Start }, style: track }) { mut v =>
-        v.on_click(msg)
+        v.on_click(msg.clone())
         v.rect("knob", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, style: knob })
     }
 }
@@ -105,10 +120,11 @@ pub fn choice(mut v: ui.View<Msg>, key: str, value: str, msg: Msg) {
     let p = pal()
     let st = v.style(ui.Style {
         bg: .Some(p.raised), hover_bg: .Some(ui.Color.srgb(44, 44, 49, 1.0)), border_w: 1.0, border: .Some(p.line), radius: 8.0
+        hover_border: .Some(ui.Color.srgb(255, 255, 255, 0.16)), pressed_opacity: .Some(0.7)
         pad: ui.Insets { left: 12.0, right: 10.0, top: 0.0, bottom: 0.0 }, animate: true
     })
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 10.0, align: .Center, style: st }) { mut v =>
-        v.on_click(msg)
+        v.on_click(msg.clone())
         say(mut v, "value", value, 13.0, ui.FACE_REGULAR, p.text)
         icon(mut v, "chev", "chevron.up.chevron.down", 10.0, p.muted)
     }
@@ -119,10 +135,11 @@ pub fn ghost(mut v: ui.View<Msg>, key: str, sym: str, label: str, msg: Msg) {
     let p = pal()
     let st = v.style(ui.Style {
         bg: .Some(p.raised), hover_bg: .Some(ui.Color.srgb(44, 44, 49, 1.0)), border_w: 1.0, border: .Some(p.line), radius: 8.0
+        hover_border: .Some(ui.Color.srgb(255, 255, 255, 0.16)), pressed_opacity: .Some(0.7), animate: true
         pad: ui.Insets { left: 12.0, right: 12.0, top: 0.0, bottom: 0.0 }
     })
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 7.0, align: .Center, style: st }) { mut v =>
-        v.on_click(msg)
+        v.on_click(msg.clone())
         if sym.len() > 0 { icon(mut v, "i", sym, 12.0, p.muted) }
         say(mut v, "l", label, 13.0, ui.FACE_MEDIUM, p.text)
     }
@@ -134,10 +151,10 @@ pub fn primary(mut v: ui.View<Msg>, key: str, sym: str, label: str, w: f32, msg:
     let st = v.style(ui.Style {
         gradient: .Some(ui.Gradient { from: ui.Color.srgb(214, 34, 60, 1.0), to: ui.Color.srgb(150, 22, 42, 1.0), vertical: true })
         radius: 12.0, border_w: 1.0, border: .Some(ui.Color.srgb(255, 120, 140, 0.25))
-        shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.45, hover_opacity: .Some(0.9), pressed_opacity: .Some(0.8)
+        shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.45, hover_opacity: .Some(0.92), pressed_opacity: .Some(0.75), animate: true
     })
     v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 50.0 }, gap: 10.0, align: .Center, justify: .Center, style: st }) { mut v =>
-        v.on_click(msg)
+        v.on_click(msg.clone())
         icon(mut v, "i", sym, 18.0, p.text)
         say(mut v, "l", label, 16.0, ui.FACE_SEMIBOLD, p.text)
     }
@@ -172,7 +189,7 @@ pub fn card_style(mut v: ui.View<Msg>, selected: bool) -> ui.StyleId {
         hover_bg: .Some(if selected { ui.Color.srgb(226, 36, 62, 0.11) } else { ui.Color.srgb(29, 29, 33, 1.0) })
         border_w: if selected { 1.5 } else { 1.0 }, border: .Some(if selected { p.red } else { p.line })
         hover_border: .Some(if selected { p.red } else { ui.Color.srgb(255, 255, 255, 0.16) })
-        radius: 12.0, animate: true
+        radius: 12.0, animate: true, pressed_opacity: .Some(0.85)
     })
 }
 
@@ -238,21 +255,23 @@ pub fn row_button(mut v: ui.View<Msg>, key: str, title: str, sub: str, label: st
 
 /// A settings row showing a value (`keycap`: drawn as a key, for shortcuts).
 /// A shortcut row: its keycap is a button; while `wait`ing for keys it glows red.
-pub fn row_key(mut v: ui.View<Msg>, key: str, title: str, value: str, wait: bool, move msg: Msg) {
+pub fn row_key(mut v: ui.View<Msg>, key: str, title: str, value: str, wait: bool, saved: bool, move msg: Msg) {
     let p = pal()
+    // Just saved: green for a moment, then easing back.
+    let green = ui.Color.srgb(52, 199, 89, 1.0)
     v.col(key, ui.Box { gap: 0.0 }) { mut v =>
         rule(mut v, "rule", false)
         v.row("row", ui.Box { gap: 16.0, align: .Center, pad: ROW_PAD }) { mut v =>
             row_words(mut v, title, "")
             let st = v.style(ui.Style {
-                bg: .Some(if wait { p.tint } else { p.raised }), border_w: 1.0
-                border: .Some(if wait { p.red } else { ui.Color.srgb(255, 255, 255, 0.12) })
+                bg: .Some(if wait { p.tint } else if saved { ui.Color.srgb(52, 199, 89, 0.16) } else { p.raised }), border_w: 1.0, pressed_opacity: .Some(0.7)
+                border: .Some(if wait { p.red } else if saved { green } else { ui.Color.srgb(255, 255, 255, 0.12) })
                 hover_border: .Some(if wait { p.red } else { ui.Color.srgb(255, 255, 255, 0.3) })
                 radius: 6.0, pad: ui.Insets { left: 10.0, right: 10.0, top: 4.0, bottom: 4.0 }, animate: true
             })
             v.row("cap", ui.Box { w: .Hug, style: st }) { mut v =>
                 v.on_click(move msg)
-                say(mut v, "k", value, 13.0, ui.FACE_MEDIUM, if wait { p.red } else { p.text })
+                say(mut v, "k", value, 13.0, ui.FACE_MEDIUM, if wait { p.red } else if saved { green } else { p.text })
             }
         }
     }
@@ -283,15 +302,19 @@ pub fn row_segments(mut v: ui.View<Msg>, key: str, title: str, sub: str, labels:
             row_words(mut v, title, sub)
             let track = v.style(ui.Style { bg: .Some(p.raised), border_w: 1.0, border: .Some(p.line), radius: 8.0, pad: ui.Insets.all(2.0) })
             v.row("seg", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 2.0, style: track }) { mut v =>
+                let sel = v.style(ui.Style { bg: .Some(p.red), radius: 6.0, animate: true })
                 for i in 0..labels.len() {
                     let on = i == at
                     let st = v.style(ui.Style {
-                        bg: .Some(if on { p.red } else { ui.Color.clear() }), hover_bg: .Some(if on { p.red } else { p.hover })
+                        hover_bg: .Some(if on { ui.Color.clear() } else { p.hover }), pressed_opacity: .Some(0.7)
                         radius: 6.0, pad: ui.Insets { left: 12.0, right: 12.0, top: 0.0, bottom: 0.0 }, animate: true
                     })
-                    v.row("s$i", ui.Box { w: .Hug, h: .Fill, align: .Center, style: st }) { mut v =>
-                        v.on_click(msg(i))
-                        say(mut v, "l", labels[i], 12.5, ui.FACE_MEDIUM, if on { p.text } else { p.muted })
+                    v.stack("s$i", ui.Box { w: .Hug, h: .Fill }) { mut v =>
+                        if on { glide_sel(mut v, "sel", "seg-$key", sel) }
+                        v.row("in", ui.Box { w: .Hug, h: .Fill, align: .Center, style: st }) { mut v =>
+                            v.on_click(msg(i))
+                            say(mut v, "l", labels[i], 12.5, ui.FACE_MEDIUM, if on { p.text } else { p.muted })
+                        }
                     }
                 }
             }
@@ -304,10 +327,10 @@ pub fn tool(mut v: ui.View<Msg>, key: str, sym: str, active: bool, msg: Msg) {
     let p = pal()
     let st = v.style(ui.Style {
         bg: .Some(if active { p.tint } else { ui.Color.clear() }), hover_bg: .Some(if active { p.tint } else { ui.Color.srgb(255, 255, 255, 0.09) })
-        radius: 11.0, animate: true
+        radius: 11.0, animate: true, fade_enter: true, pressed_opacity: .Some(0.6)
     })
     v.col(key, ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 38.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
-        v.on_click(msg)
+        v.on_click(msg.clone())
         icon(mut v, "i", sym, 16.0, if active { p.red } else { p.text })
     }
 }

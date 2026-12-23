@@ -14,6 +14,8 @@ pub struct Hotkeys {
     mic: str = "ctrl+opt+m"
     sound: str = "ctrl+opt+s"
     toolbar: str = "ctrl+opt+v"
+    /// Pause or resume the recording.
+    pause: str = "ctrl+opt+p"
 }
 
 @derive(std.Json, Eq, Show)

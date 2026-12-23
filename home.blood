@@ -85,12 +85,17 @@ pub fn draw_home(a: App, mut v: ui.View<Msg>) {
             draw_sidebar(a, mut v)
             rule(mut v, "side-rule", true)
             let page = v.style(ui.Style { pad: ui.Insets { left: 30.0, right: 30.0, top: 26.0, bottom: 22.0 } })
-            v.col("page", ui.Box { w: .Fill, h: .Fill, gap: 20.0, style: page }) { mut v =>
-                match a.page {
-                    .Record => draw_record_page(a, mut v)
-                    .Recordings => draw_recordings_page(a, mut v)
-                    .Presets => draw_presets_page(a, mut v)
-                    .Settings => draw_settings_page(a, mut v)
+            v.col("page", ui.Box { w: .Fill, h: .Fill, style: page }) { mut v =>
+                // Keyed by page, so a new page fades and rises in.
+                let name = match a.page { .Record => "rec", .Recordings => "lib", .Presets => "pre", .Settings => "set" }
+                let rise = arrive(mut v, 10.0)
+                v.col("p-$name", ui.Box { w: .Fill, h: .Fill, gap: 20.0, style: rise }) { mut v =>
+                    match a.page {
+                        .Record => draw_record_page(a, mut v)
+                        .Recordings => draw_recordings_page(a, mut v)
+                        .Presets => draw_presets_page(a, mut v)
+                        .Settings => draw_settings_page(a, mut v)
+                    }
                 }
             }
         }
@@ -119,30 +124,25 @@ fn draw_header(a: App, mut v: ui.View<Msg>) {
         say(mut v, "tag", "Capture in motion.", 11.5 * k, ui.FACE_REGULAR, p.muted)
         v.spacer("fill", .Fill, .Fixed { pt: 1.0 })
         if a.phase is .Recording { say(mut v, "live", "● Recording ${clock(a.elapsed)}", 11.5 * k, ui.FACE_SEMIBOLD, p.red) }
-        let on = a.page is .Settings
-        let gear = v.style(ui.Style { radius: 6.0, bg: .Some(if on { p.tint } else { ui.Color.clear() }), hover_bg: .Some(ui.Color.srgb(255, 255, 255, 0.08)) })
-        v.col("gear", ui.Box { w: .Fixed { pt: 24.0 * k }, h: .Fixed { pt: 22.0 * k }, align: .Center, justify: .Center, style: gear }) { mut v =>
-            v.on_click(.Go { page: .Settings })
-            icon(mut v, "i", "gearshape", 12.0 * k, if on { p.red } else { p.muted })
-        }
     }
 }
 
 fn nav(a: App, mut v: ui.View<Msg>, key: str, sym: str, label: str, page: Page) {
     let p = pal()
     let on = a.page == page
-    let st = if on {
-        v.style(ui.Style {
-            gradient: .Some(ui.Gradient { from: ui.Color.srgb(150, 22, 42, 0.75), to: ui.Color.srgb(90, 14, 28, 0.45) })
-            border_w: 1.0, border: .Some(p.rim), radius: 10.0
-        })
-    } else {
-        v.style(ui.Style { radius: 10.0, hover_bg: .Some(p.hover), animate: true })
-    }
-    v.row(key, ui.Box { h: .Fixed { pt: 40.0 }, gap: 12.0, align: .Center, pad: ui.Insets { left: 12.0, right: 10.0, top: 0.0, bottom: 0.0 }, style: st }) { mut v =>
-        v.on_click(.Go { page })
-        icon(mut v, "i", sym, 16.0, if on { p.text } else { p.muted })
-        say(mut v, "l", label, 14.0, ui.FACE_MEDIUM, if on { p.text } else { ui.Color.srgb(200, 200, 206, 1.0) })
+    let sel = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: ui.Color.srgb(150, 22, 42, 0.75), to: ui.Color.srgb(90, 14, 28, 0.45) })
+        border_w: 1.0, border: .Some(p.rim), radius: 10.0, animate: true
+    })
+    let st = v.style(ui.Style { radius: 10.0, hover_bg: .Some(if on { ui.Color.clear() } else { p.hover }), pressed_opacity: .Some(0.75), animate: true })
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: 40.0 } }) { mut v =>
+        // One highlight, gliding from page to page.
+        if on { glide_sel(mut v, "sel", "nav-sel", sel) }
+        v.row("in", ui.Box { w: .Fill, h: .Fill, gap: 12.0, align: .Center, pad: ui.Insets { left: 12.0, right: 10.0, top: 0.0, bottom: 0.0 }, style: st }) { mut v =>
+            v.on_click(.Go { page })
+            icon(mut v, "i", sym, 16.0, if on { p.text } else { p.muted })
+            say(mut v, "l", label, 14.0, ui.FACE_MEDIUM, if on { p.text } else { ui.Color.srgb(200, 200, 206, 1.0) })
+        }
     }
 }
 
@@ -306,7 +306,7 @@ fn option(mut v: ui.View<Msg>, key: str, sym: str, title: str, sub: str, on: boo
     let p = pal()
     let st = card_style(mut v, false)
     v.row(key, ui.Box { h: .Fixed { pt: 60.0 }, gap: 12.0, align: .Center, pad: ui.Insets { left: 16.0, right: 14.0, top: 0.0, bottom: 0.0 }, style: st }) { mut v =>
-        v.on_click(msg)
+        v.on_click(msg.clone())
         icon(mut v, "i", sym, 17.0, p.text)
         v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
             say(mut v, "t", title, 13.5, ui.FACE_SEMIBOLD, p.text)
@@ -378,6 +378,26 @@ fn draw_record_page(a: App, mut v: ui.View<Msg>) {
     }
 }
 
+/// Just exported: the file, with ways to use it straight away.
+fn saved_banner(a: App, mut v: ui.View<Msg>) {
+    let p = pal()
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(52, 199, 89, 0.10)), border_w: 1.0, border: .Some(ui.Color.srgb(52, 199, 89, 0.45)), radius: 12.0
+        pad: ui.Insets { left: 14.0, right: 10.0, top: 10.0, bottom: 10.0 }, fade_enter: true, fade_exit: true, enter_dy: -8.0, animate: true
+    })
+    v.row("saved", ui.Box { w: .Fill, gap: 10.0, align: .Center, style: st }) { mut v =>
+        icon(mut v, "ok", "checkmark.circle.fill", 18.0, ui.Color.srgb(52, 199, 89, 1.0))
+        v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            say(mut v, "t", if a.copied { "Copied: paste it into a chat or an email" } else { "Your recording is ready" }, 13.5, ui.FACE_SEMIBOLD, p.text)
+            say(mut v, "s", std.path.file_name(a.saved) catch { _ => a.saved.clone() }, 12.0, ui.FACE_REGULAR, p.muted)
+        }
+        ghost(mut v, "copy", "doc.on.doc", if a.copied { "Copied" } else { "Copy" }, .Saved { act: 0 })
+        ghost(mut v, "show", "folder", if std.os.target() is .Windows { "Show in Explorer" } else { "Show in Finder" }, .Saved { act: 1 })
+        ghost(mut v, "open", "play.fill", "Open", .Saved { act: 2 })
+        tool(mut v, "close", "xmark", false, .Saved { act: 3 })
+    }
+}
+
 fn draw_recordings_page(a: App, mut v: ui.View<Msg>) {
     let p = pal()
     let total: u64 = 0
@@ -390,6 +410,7 @@ fn draw_recordings_page(a: App, mut v: ui.View<Msg>) {
         ghost(mut v, "folder", "folder", "Open folder", .ShowFolder)
         ghost(mut v, "new", "record.circle", "New recording", .Go { page: .Record })
     }
+    if a.saved.len() > 0 { saved_banner(a, mut v) }
     if a.files.len() == 0 {
         v.col("empty", ui.Box { w: .Fill, h: .Fill, gap: 12.0, align: .Center, justify: .Center }) { mut v =>
             tile(mut v, "tile", "film", 56.0)
@@ -407,7 +428,7 @@ fn draw_recordings_page(a: App, mut v: ui.View<Msg>) {
                 v.col("f$i", ui.Box { gap: 9.0 }) { mut v =>
                     let st = v.style(ui.Style {
                         bg: .Some(ui.Color.srgb(14, 14, 16, 1.0)), border_w: 1.0, border: .Some(p.line), hover_border: .Some(p.red)
-                        radius: 11.0, clip_children: true, animate: true
+                        radius: 11.0, clip_children: true, animate: true, fade_enter: true, shadow_blur: 0.0, pressed_opacity: .Some(0.85)
                     })
                     v.stack("pic", ui.Box { w: .Fill, h: .Fixed { pt: 146.0 }, style: st }) { mut v =>
                         v.on_click(.Open { i, reveal: false })
@@ -477,14 +498,18 @@ fn draw_presets_page(a: App, mut v: ui.View<Msg>) {
 fn subnav(a: App, mut v: ui.View<Msg>, key: str, sym: str, label: str, tab: Tab) {
     let p = pal()
     let on = a.tab == tab
+    let sel = v.style(ui.Style { bg: .Some(p.red), radius: 8.0, animate: true })
     let st = v.style(ui.Style {
-        bg: .Some(if on { p.red } else { ui.Color.clear() }), hover_bg: .Some(if on { p.red } else { p.hover })
+        hover_bg: .Some(if on { ui.Color.clear() } else { p.hover }), pressed_opacity: .Some(0.75)
         radius: 8.0, pad: ui.Insets { left: 12.0, right: 13.0, top: 0.0, bottom: 0.0 }, animate: true
     })
-    v.row(key, ui.Box { w: .Hug, h: .Fill, gap: 7.0, align: .Center, style: st }) { mut v =>
-        v.on_click(.SetTab { tab })
-        icon(mut v, "i", sym, 12.0, if on { p.text } else { p.muted })
-        say(mut v, "l", label, 12.5, ui.FACE_MEDIUM, if on { p.text } else { ui.Color.srgb(200, 200, 206, 1.0) })
+    v.stack(key, ui.Box { w: .Hug, h: .Fill }) { mut v =>
+        if on { glide_sel(mut v, "sel", "tab-sel", sel) }
+        v.row("in", ui.Box { w: .Hug, h: .Fill, gap: 7.0, align: .Center, style: st }) { mut v =>
+            v.on_click(.SetTab { tab })
+            icon(mut v, "i", sym, 12.0, if on { p.text } else { p.muted })
+            say(mut v, "l", label, 12.5, ui.FACE_MEDIUM, if on { p.text } else { ui.Color.srgb(200, 200, 206, 1.0) })
+        }
     }
 }
 
@@ -503,7 +528,9 @@ fn draw_settings_page(a: App, mut v: ui.View<Msg>) {
     }
     let head = v.style(ui.Style { color: .Some(p.faint), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
     let muted = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
-    v.scroll("content", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+    let tab = match a.tab { .General => "gen", .Recording => "rec", .Audio => "aud", .Camera => "cam", .Output => "out", .Shortcuts => "key", .Appearance => "look" }
+    let rise = arrive(mut v, 8.0)
+    v.scroll("content-$tab", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: rise }) { mut v =>
         draw_settings(a, mut v, head, muted)
         if a.status.len() > 0 { say(mut v, "status", a.status, 12.0, ui.FACE_REGULAR, p.muted) }
     }

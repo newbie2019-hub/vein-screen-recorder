@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
 
 int vein_media_luma(const uint8_t **data, int *stride, int *w, int *h);
 
@@ -35,12 +36,59 @@ void vein_ocr_reset(void) { g_have_grid = 0; }
 
 // Recognises text in the current export frame into `out`. Returns the bytes written, -1 when
 // the frame hasn't changed since the last call (the caller reuses its last result), or -2.
+static int64_t recognise(const uint8_t *y, int stride, int w, int h, uint8_t *out, uint64_t cap);
+
 int64_t vein_ocr_current(uint8_t *out, uint64_t cap) {
     const uint8_t *y;
     int stride, w, h;
     if (vein_media_luma(&y, &stride, &w, &h) < 0) return -2;
     if (!changed(y, stride, w, h)) return -1;
+    return recognise(y, stride, w, h, out, cap);
+}
 
+// The same, off the main thread so the windows stay smooth while a recording is scanned:
+// vein_ocr_start copies the frame and starts reading it (0), or returns -1 (unchanged) or -2;
+// vein_ocr_poll then returns -3 until the words are ready, then what vein_ocr_current would.
+static dispatch_queue_t g_q;
+static uint8_t *g_res;
+static _Atomic int64_t g_res_n = -3;
+static _Atomic int g_busy;
+
+int64_t vein_ocr_start(void) {
+    const uint8_t *y;
+    int stride, w, h;
+    if (atomic_load(&g_busy)) return -2;
+    if (vein_media_luma(&y, &stride, &w, &h) < 0) return -2;
+    if (!changed(y, stride, w, h)) return -1;
+    size_t size = (size_t)stride * h;
+    uint8_t *copy = malloc(size);
+    if (!copy) return -2;
+    memcpy(copy, y, size);
+    if (!g_q) g_q = dispatch_queue_create("vein.ocr", DISPATCH_QUEUE_SERIAL);
+    if (!g_res) g_res = malloc(1 << 20);
+    atomic_store(&g_res_n, -3);
+    atomic_store(&g_busy, 1);
+    dispatch_async(g_q, ^{
+        @autoreleasepool {
+            int64_t n = g_res ? recognise(copy, stride, w, h, g_res, 1 << 20) : -2;
+            free(copy);
+            atomic_store(&g_res_n, n);
+            atomic_store(&g_busy, 0);
+        }
+    });
+    return 0;
+}
+
+int64_t vein_ocr_poll(uint8_t *out, uint64_t cap) {
+    if (atomic_load(&g_busy)) return -3;
+    int64_t n = atomic_exchange(&g_res_n, -3);
+    if (n < 0) return n == -3 ? -2 : n;
+    if ((uint64_t)n > cap) n = (int64_t)cap;
+    memcpy(out, g_res, (size_t)n);
+    return n;
+}
+
+static int64_t recognise(const uint8_t *y, int stride, int w, int h, uint8_t *out, uint64_t cap) {
     CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
     CGDataProviderRef dp = CGDataProviderCreateWithData(NULL, y, (size_t)stride * h, NULL);
     CGImageRef img = CGImageCreate(w, h, 8, 8, stride, gray, (CGBitmapInfo)kCGImageAlphaNone, dp, NULL, false,

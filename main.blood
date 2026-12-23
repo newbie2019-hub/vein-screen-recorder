@@ -18,6 +18,9 @@ extern service Rec {
     fn menu_update(recording: u32, secs: f64, bar: u32, record_hint: [u8], bar_hint: [u8]) = "vein_menu_update"
     fn menu_take() -> u32 = "vein_menu_take"
     fn key_capture(on: u32) = "vein_key_capture"
+    fn pause(on: u32) = "vein_rec_pause"
+    fn copy_file(path: [u8]) -> u32 = "vein_copy_file"
+    fn paused() -> u32 = "vein_rec_paused"
     fn key_captured(mut mods: u32) -> i32 = "vein_key_captured"
     fn stop() -> i32 = "vein_rec_stop"
     fn state() -> i32 = "vein_rec_state"
@@ -47,6 +50,8 @@ extern service Media {
 extern service Ocr {
     fn reset() = "vein_ocr_reset"
     fn current(mut out: [u8]) -> i64 = "vein_ocr_current"
+    fn start() -> i64 = "vein_ocr_start"
+    fn poll(mut out: [u8]) -> i64 = "vein_ocr_poll"
 }
 
 /// A problem to report to the user.
@@ -379,7 +384,7 @@ pub fn Exporter.step(mut e: Exporter, n: u64) -> bool needs { Media, Cam, Keys, 
             if b.active(t) { e.f.blur(Rect { x: (b.at.x - ox) * k, y: (b.at.y - oy) * k, w: b.at.w * k, h: b.at.h * k }) }
         }
         // Drawings go over the blurs, so a box drawn around a hidden secret still shows.
-        for m in e.tl.marks { e.f.mark(m, t, ox, oy, k) }
+        for m in e.tl.marks { if m.tool is .Text { e.f.text(m, t, ox, oy, k) } else { e.f.mark(m, t, ox, oy, k) } }
         if e.tl.cursor.len() > 0 {
             e.ci = cursor_index(e.tl.cursor, e.ci, t)
             e.f.pointer(e.o.look.cursor, e.tl.cursor, e.ci, t, e.poly, ox, oy, k, e.o.cursor * e.tl.scale * k)
@@ -422,6 +427,10 @@ pub struct Scanner {
     last: Vec<Hit> = []
     found: Vec<Found> = []
     buf: Vec<u8> = []
+    /// Read frames in the background (the app); the command line reads them in place.
+    background: bool = false
+    /// A frame is being read in the background.
+    waiting: bool = false
 }
 
 pub fn Scanner.open(dir: str, duration: f64) -> Scanner needs { Media, Ocr } fails { Failed } {
@@ -442,6 +451,13 @@ pub fn Scanner.progress(s: Scanner) -> f64 {
 
 /// Reads one more frame. Returns true once the whole recording is read.
 pub fn Scanner.step(mut s: Scanner) -> bool needs { Media, Ocr } fails { Failed } {
+    if s.waiting {
+        let n = Ocr.poll(mut s.buf)
+        if n == -3i64 { return false }
+        s.waiting = false
+        s.take(n)
+        return false
+    }
     if s.t > s.duration {
         merge(mut s.found, [], s.prev, s.duration)
         let _ = Media.finish()
@@ -451,8 +467,22 @@ pub fn Scanner.step(mut s: Scanner) -> bool needs { Media, Ocr } fails { Failed 
         let _ = Media.finish()
         fail Failed { why: "can't decode the recording at ${s.t}s" }
     }
-    // -1: same picture as last time, so the same secrets; -2: nothing readable.
-    let n = Ocr.current(mut s.buf)
+    if s.background {
+        let started = Ocr.start()
+        if started == 0i64 {
+            s.waiting = true
+            return false
+        }
+        s.take(started)
+        return false
+    }
+    s.take(Ocr.current(mut s.buf))
+    false
+}
+
+/// Takes what text recognition gave for the frame at `s.t` (`n` bytes of words in `s.buf`; -1:
+/// the same picture as last time, so the same secrets; -2: nothing readable), then moves on.
+priv fn Scanner.take(mut s: Scanner, n: i64) {
     if n >= 0i64 {
         let text = std.text.from_utf8_slice(s.buf.slice(0, n.to_u64())) ?? ""
         s.last = find_in_text(text)
@@ -462,7 +492,6 @@ pub fn Scanner.step(mut s: Scanner) -> bool needs { Media, Ocr } fails { Failed 
     merge(mut s.found, s.last, s.prev, s.t)
     s.prev = s.t
     s.t += SCAN_EVERY
-    false
 }
 
 pub fn Found.span(f: Found) -> Span {

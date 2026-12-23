@@ -5,7 +5,7 @@ namespace vein
 
 /// The kinds of mark.
 @derive(std.Json, Copy, Eq, Show)
-pub enum Tool { Pen, Line, Arrow, Rect, Ellipse }
+pub enum Tool { Pen, Line, Arrow, Rect, Ellipse, Text }
 
 /// A point in source pixels, drawn `t` seconds after recording started.
 @derive(std.Json, Copy, Eq, Show)
@@ -13,9 +13,13 @@ pub struct Ink { x: f64, y: f64, t: f64 }
 
 /// One drawn mark, on screen from `start` to `end` seconds. A pen's `pts` are its stroke, and
 /// play back as they were drawn. A line or arrow runs from `pts[0]` to `pts[1]`; for a box or
-/// ellipse they are opposite corners. `rgb` is 0xRRGGBB and `width` is in source pixels.
+/// ellipse they are opposite corners. `rgb` is 0xRRGGBB and `width` is in source pixels. Text
+/// is `text` in a box from `pts[0]` to `pts[1]`, its font `width` pixels.
 @derive(std.Json, Eq, Show)
-pub struct Mark { tool: Tool, pts: Vec<Ink>, rgb: u32, width: f64, start: f64, end: f64 }
+pub struct Mark { tool: Tool, pts: Vec<Ink>, rgb: u32, width: f64, start: f64, end: f64, text: str = "" }
+
+/// The font text marks are drawn in, here and on screen ("" is the system font).
+pub const TEXT_FONT: str = ""
 
 /// A colour in BT.709 limited-range YUV, as the encoder takes it.
 @derive(Copy, Eq, Show)
@@ -78,6 +82,7 @@ pub fn Mark.outline(m: Mark) -> Vec<Vec<Ink>> {
             [[a, b], [left, b, right]]
         }
         .Rect => [[a, Ink { x: b.x, y: a.y, t }, b, Ink { x: a.x, y: b.y, t }, a]]
+        .Text => []
         .Ellipse => {
             let cx = (a.x + b.x) / 2.0
             let cy = (a.y + b.y) / 2.0
@@ -109,7 +114,7 @@ priv fn seg_d2(x: f64, y: f64, a: Ink, b: Ink) -> f64 {
 /// an ellipse counts anywhere in its box, so clicking inside the shape selects it too.
 pub fn Mark.hit(m: Mark, x: f64, y: f64, slop: f64) -> bool {
     let reach = m.width / 2.0 + slop
-    if m.tool is .Rect | .Ellipse {
+    if m.tool is .Rect | .Ellipse | .Text {
         let b = m.bounds()
         return m.pts.len() >= 2 && x >= b.x - reach && x <= b.x + b.w + reach && y >= b.y - reach && y <= b.y + b.h + reach
     }
@@ -125,7 +130,7 @@ pub fn Mark.hit(m: Mark, x: f64, y: f64, slop: f64) -> bool {
 /// Every point as `(p - from) * scale + to`, per axis.
 priv fn Mark.mapped(m: Mark, fx: f64, fy: f64, sx: f64, sy: f64, tx: f64, ty: f64) -> Mark {
     Mark {
-        tool: m.tool, rgb: m.rgb, width: m.width, start: m.start, end: m.end,
+        tool: m.tool, rgb: m.rgb, width: m.width, start: m.start, end: m.end, text: m.text.clone(),
         pts: [Ink { x: (p.x - fx) * sx + tx, y: (p.y - fy) * sy + ty, t: p.t } for p in m.pts],
     }
 }
@@ -139,6 +144,13 @@ pub fn Mark.moved(m: Mark, dx: f64, dy: f64) -> Mark {
 /// line's width) only moves.
 pub fn Mark.resized(m: Mark, to: Rect) -> Mark {
     let b = m.bounds()
+    // Text keeps its shape: it grows with the box's height, and its font with it.
+    if m.tool is .Text && b.h > 0.0 {
+        let k = to.h / b.h
+        let out = m.mapped(b.x, b.y, k, k, to.x, to.y)
+        out.width = m.width * k
+        return out
+    }
     let sx = if b.w > 0.0 { to.w / b.w } else { 1.0 }
     let sy = if b.h > 0.0 { to.h / b.h } else { 1.0 }
     m.mapped(b.x, b.y, sx, sy, to.x, to.y)
@@ -249,7 +261,7 @@ priv fn blend(a: u8, b: u8, c: u64, max: u64) -> u8 {
 /// pixel. Strokes are anti-aliased with round caps and joins, and stay at least a pixel wide.
 pub fn Frame.mark(mut f: Frame, m: Mark, now: f64, ox: f64, oy: f64, k: f64) {
     let n = m.shown(now)
-    if n == 0 || k <= 0.0 { return }
+    if n == 0 || k <= 0.0 || m.tool is .Text { return }
     let r = std.f64.max(m.width * k, 1.0) / 2.0
     // Everything painted is within `grow` of the mark's points: half the stroke, its soft edge,
     // and for an arrow its head.
@@ -293,6 +305,47 @@ pub fn Frame.mark(mut f: Frame, m: Mark, now: f64, ox: f64, oy: f64, k: f64) {
             if a != 0 {
                 f.u[at + col] = blend(f.u[at + col], c.u, a, 1020)
                 f.v[at + col] = blend(f.v[at + col], c.v, a, 1020)
+            }
+        }
+    }
+}
+
+/// Paints a text mark as it is at `now`, mapped like `Frame.mark`. The letters are drawn by the
+/// platform (CoreText) at the output size, so they stay sharp.
+pub fn Frame.text(mut f: Frame, m: Mark, now: f64, ox: f64, oy: f64, k: f64) needs { Keys } {
+    if m.shown(now) == 0 || k <= 0.0 || !(m.tool is .Text) || m.text.len() == 0 || m.pts.is_empty() { return }
+    let px = m.width * k
+    if px < 1.0 { return }
+    let w: u32 = 0
+    let h: u32 = 0
+    let a: Vec<u8> = []
+    let _ = Keys.text(std.bytes.of_str(m.text), std.bytes.of_str(TEXT_FONT), px, mut a, mut w, mut h)
+    if w == 0 || h == 0 { return }
+    a = Vec.zeroed_u8(w.to_u64() * h.to_u64())
+    let _ = Keys.text(std.bytes.of_str(m.text), std.bytes.of_str(TEXT_FONT), px, mut a, mut w, mut h)
+    f.glyphs(a, w.to_u64(), h.to_u64(), (m.pts[0].x - ox) * k, (m.pts[0].y - oy) * k, rgb_to_yuv(m.rgb))
+}
+
+/// Blends `c` into the frame through a coverage bitmap (`w`×`h`, 0 to 255) whose top left is
+/// at output pixel (x, y); whatever falls off the frame is skipped.
+pub fn Frame.glyphs(mut f: Frame, a: [u8], w: u64, h: u64, x: f64, y: f64, c: Yuv) {
+    let x0 = std.f64.round(x)
+    let y0 = std.f64.round(y)
+    for row in 0..h {
+        let fy = y0 + row.to_f64()
+        if fy < 0.0 || fy >= f.h.to_f64() { continue }
+        for col in 0..w {
+            let fx = x0 + col.to_f64()
+            if fx < 0.0 || fx >= f.w.to_f64() { continue }
+            let cov = a[row * w + col].to_u64()
+            if cov == 0 { continue }
+            let i = fy.to_u64() * f.w + fx.to_u64()
+            f.y[i] = blend(f.y[i], c.y, cov, 255)
+            // Each chroma pixel covers 2x2 luma pixels: a quarter of the coverage from each.
+            let j = (fy.to_u64() / 2) * (f.w / 2) + fx.to_u64() / 2
+            if j < f.u.len() {
+                f.u[j] = blend(f.u[j], c.u, cov, 1020)
+                f.v[j] = blend(f.v[j], c.v, cov, 1020)
             }
         }
     }
@@ -471,3 +524,27 @@ test "marks follow the export's crop, and joins are no darker than the stroke" {
     }
     assert odd.y[8 * 33 + 16] != 0
 }
+
+test "text: a box hit anywhere, resized with its font, kept through edits and events.json" {
+    let m = Mark { tool: .Text, pts: [Ink { x: 10.0, y: 20.0, t: 0.0 }, Ink { x: 110.0, y: 50.0, t: 0.0 }], rgb: 0xFFFFFF, width: 24.0, start: 0.0, end: 9.0, text: "Hello" }
+    assert m.hit(60.0, 35.0, 0.0) && !m.hit(200.0, 35.0, 0.0)
+    assert m.outline().is_empty()
+    let big = m.resized(Rect { x: 10.0, y: 20.0, w: 500.0, h: 60.0 })
+    assert big.width == 48.0 && big.text == "Hello"
+    let b = big.bounds()
+    assert b.w == 200.0 && b.h == 60.0
+    assert m.moved(5.0, 5.0).text == "Hello"
+    let back: Mark = std.json.decode(std.json.encode(m))?
+    assert back == m
+}
+
+test "glyphs blend in their colour where covered, and nowhere else" {
+    let f = Frame.new(8, 8)
+    let c = rgb_to_yuv(0xFF0000)
+    let bits: Vec<u8> = [255, 0, 0, 128]
+    f.glyphs(bits, 2, 2, 2.0, 2.0, c)
+    assert f.y[2 * 8 + 2] == c.y
+    assert f.y[2 * 8 + 3] == f.y[0]
+    f.glyphs(bits, 2, 2, -1.0, 7.0, c)
+}
+

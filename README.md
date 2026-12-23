@@ -2,42 +2,68 @@
 
 # Vein
 
-A fast, open-source screen recorder for macOS (Windows next), written in
+A fast, open-source screen recorder for macOS (Windows coming), written in
 [Blood](https://github.com/anomalyco/blood). It records clean, then applies zooms, blurs,
 drawings and cursor effects when it exports, so videos come out small and polished and you can
 re-export with different settings.
 
+## Download
+
+Get `Vein-<version>.dmg` from [Releases](https://github.com/newbie2019-hub/vein-screen-recorder/releases),
+open it and drag Vein to Applications. It needs macOS 15 or later on an Apple Silicon Mac.
+
+The app is ad-hoc signed, not notarised, so macOS blocks it the first time. Open it, then
+choose **Open Anyway** in System Settings → Privacy & Security, or run
+`xattr -dr com.apple.quarantine /Applications/Vein.app`. macOS then asks for Screen
+Recording permission (and Microphone, Camera and Input Monitoring for those features).
+
 ## What it does
 
-- **Record a screen or one app window.** Every display and every app window is offered when
-  you press record; press the record hotkey twice to record the screen with the mouse.
-- **Small files.** A share-ready H.264 1080p export is typically 2–5× smaller than the macOS
-  recorder's; a `small` HEVC preset halves that again.
+- **Record a screen, a window or an area**, after an optional 3, 5 or 10 second countdown.
+  Pick what to record on the Record page, which shows a live preview.
+- **Pause and resume** from the toolbar or a hotkey; the video carries on without a gap.
+- **Small files.** Presets from a small 1080p HEVC export to a sharp 60 fps one. A
+  share-ready 1080p export is typically 2–5× smaller than the macOS recorder's.
 - **Zoom on the mouse.** Hold the zoom hotkey to zoom in while you hold it, or tap it to stay
-  zoomed. Zoom the whole video in, or put a round or square magnifier over it (Settings has
-  the style, its size and how much it magnifies). Either way it follows the mouse smoothly.
-- **Blur secrets.** Drag a blur box while recording, and after you stop Vein reads the screen
-  (text recognition, on device) to find emails, API keys, tokens, card numbers and passwords.
-  You review the finds before export.
-- **Draw on the screen.** Pen, line, arrow, box and ellipse in six colours; select to move,
-  resize, recolour or delete. Drawings play back in the video as you drew them.
-- **Microphone and system sound** as separate tracks, each switchable on and off while
-  recording, mixed at export with their own volumes.
-- **Hotkeys you can change**, a library of your recordings, and start-at-login.
+  zoomed. Zoom the whole video, or put a round or square magnifier over it.
+- **Blur secrets.** Drag a blur box while recording. After you stop, Vein reads the screen
+  (text recognition, on device) to find emails, API keys, tokens, card numbers and passwords,
+  and you review the finds before export.
+- **Draw on the screen.** Pen, line, arrow, box, ellipse and text in six colours. Select to
+  move, resize, recolour or delete. Drawings play back in the video as you drew them.
+- **Camera bubble** you drag and resize on screen: circle, rounded square or 16:9, mirrored
+  or not.
+- **Keystrokes** shown on screen and in the video, all keys or only shortcuts, styled as you
+  like. Nothing typed into password fields is shown.
+- **Cursor effects**: a bigger or hidden cursor, and click animations (ripple, pulse, halo,
+  spotlight).
+- **Backgrounds**: put the recording on a gradient, a colour or your own picture, with
+  padding, rounded corners and a shadow.
+- **Microphone and system sound** as separate tracks, each switchable while recording.
+- **After export**, copy the video to paste into a chat or an email, show it in Finder or
+  open it.
+- A library of your recordings, a menu-bar item, and start at login.
 
 ## Hotkeys
 
 | Default | Does |
 |---|---|
-| ⌃⌥R | Record (choose what) / stop. Press twice to record the screen with the mouse |
+| ⌃⌥R | Open the Record page, then record, then stop |
+| ⌃⌥P | Pause or resume |
 | ⌃⌥Z | Zoom on the mouse: hold, or tap to stay zoomed |
 | ⌃⌥B | Drag a blur box |
 | ⌃⌥D | Draw on the screen |
 | ⌃⌥M / ⌃⌥S | Microphone / system sound on and off |
 | ⌃⌥V | Show or hide the toolbar |
 
-Change them in `~/Library/Application Support/Vein/settings.json` (Settings → Edit hotkeys),
-then press Reload.
+To change one, click it in Settings → Shortcuts and press the new keys. While drawing, ⌘P,
+⌘L, ⌘A, ⌘B, ⌘O, ⌘T, ⌘S and ⌘E pick the pen, line, arrow, box, ellipse, text, select and
+eraser tools; Esc finishes and Delete removes the selection.
+
+## Windows
+
+The Windows version is written and compiles, but hasn't been run yet, so there's no Windows
+download. [docs/windows.md](docs/windows.md) has how to build it and what still needs testing.
 
 ## Build
 
@@ -96,7 +122,10 @@ A recording is a folder: `screen.mp4` (native resolution, no cursor) and `events
 | `main.blood` | Recording sessions, the exporter, the command line |
 | `timeline.blood`, `draw.blood`, `marks.blood` | Effects, zoom maths, rendering into frames |
 | `secrets.blood` | Detecting secrets in recognised text |
-| `app.blood`, `settings.blood` | The app's windows, hotkeys and settings |
+| `app.blood`, `home.blood`, `widgets.blood` | The app's windows, its pages and controls |
+| `settings.blood` | Settings and hotkeys |
+| `camera.blood`, `keys.blood`, `cursor_fx.blood`, `background.blood`, `zoom_fx.blood` | The camera bubble, keystrokes, cursor effects, backgrounds and zoom lens |
+| `capture_win.c`, `stubs_win.c` | The Windows side |
 
 ## Licence
 

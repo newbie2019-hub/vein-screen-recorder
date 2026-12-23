@@ -26,6 +26,8 @@ pub enum Win {
     Picker
     Canvas
     Palette
+    /// Where a text mark is typed.
+    TextBox
     Review
     // -- windows: camera --
 
@@ -37,7 +39,7 @@ pub enum Phase { Idle, Counting, Starting, Recording, Stopping, Scanning, Review
 
 /// The drawing palette's tools: the mark kinds, plus selecting and erasing.
 @derive(Copy, Eq, Show)
-pub enum DrawTool { Pen, Line, Arrow, Box, Ellipse, Select, Eraser }
+pub enum DrawTool { Pen, Line, Arrow, Box, Ellipse, Text, Select, Eraser }
 
 /// What a drag on the drawing layer is doing to the selected mark.
 @derive(Copy, Eq, Show)
@@ -59,7 +61,7 @@ pub enum Tab { General, Recording, Audio, Camera, Output, Shortcuts, Appearance 
 @derive(Copy, Eq, Show)
 pub struct Shot { img: ui.ImageId = ui.ImageId { raw: 0 }, w: u32 = 0, h: u32 = 0 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum Msg {
     /// The record hotkey or toolbar button: opens the Record page, then records, then stops.
     Record
@@ -103,6 +105,16 @@ pub enum Msg {
     DeleteMark
     ClearMarks
     Sketch { start: bool, end: bool, x: f32, y: f32, sx: f32, sy: f32 }
+    /// The pause hotkey or toolbar button.
+    Pause
+    /// The export notice: 0 copy the file, 1 show it, 2 open it, 3 dismiss.
+    Saved { act: u32 }
+    /// The text being typed for a text mark, as it changes.
+    Typed { s: str }
+    /// Enter: the text goes on screen. Esc: it's dropped.
+    TextDone
+    TextCancel
+    FocusText
     // -- msgs: cursor --
     CursorShow
     CursorPress
@@ -131,13 +143,30 @@ priv const HK_MIC: u32 = 4
 priv const HK_SOUND: u32 = 5
 priv const HK_TOOLBAR: u32 = 6
 priv const HK_DRAW: u32 = 7
-priv const HK_COUNT: u32 = 7
+priv const HK_PAUSE: u32 = 8
+priv const HK_COUNT: u32 = 8
+/// While drawing, ⌘ plus a letter picks a tool (Ctrl on Windows): these hotkey ids onwards.
+priv const HK_TOOLS: u32 = 20
+priv const TOOL_KEYS: [str; 8] = ["cmd+p", "cmd+l", "cmd+a", "cmd+b", "cmd+o", "cmd+t", "cmd+s", "cmd+e"]
+/// While drawing (and not typing), Esc finishes and Delete removes the selection. The drawing
+/// layer never takes the keyboard, so these are hotkeys too: ids from HK_EDIT, macOS key codes
+/// then Windows ones (Esc, Delete, Forward Delete).
+priv const HK_EDIT: u32 = 30
+priv const EDIT_KEYS_MAC: [u32; 3] = [53, 51, 117]
+priv const EDIT_KEYS_WIN: [u32; 3] = [27, 8, 46]
+priv const TOOL_NAMES: [str; 8] = ["Pen", "Line", "Arrow", "Box", "Ellipse", "Text", "Select", "Eraser"]
+/// Text sizes in points, by the palette's width setting.
+priv const TEXT_PT: [f64; 3] = [20.0, 32.0, 48.0]
+
+fn tool_of(i: u64) -> DrawTool {
+    match i { 0 => .Pen, 1 => .Line, 2 => .Arrow, 3 => .Box, 4 => .Ellipse, 5 => .Text, 6 => .Select, _ => .Eraser }
+}
 
 /// Drawing colours (0xRRGGBB) and stroke widths (points).
 priv const INKS: [u32; 6] = [0xFF3B30, 0xFFCC00, 0x34C759, 0x0A84FF, 0xFFFFFF, 0x111111]
 priv const WIDTHS: [f64; 3] = [3.0, 6.0, 10.0]
 priv const PALETTE_W: f32 = 54.0
-priv const PALETTE_H: f32 = 600.0
+priv const PALETTE_H: f32 = 640.0
 /// How near (points) a click must be to pick a mark or a handle.
 priv const SLOP: f64 = 8.0
 
@@ -148,7 +177,8 @@ priv const BAR_H: f32 = 90.0
 priv const COUNT_SIZE: f32 = 260.0
 
 /// Seconds of work per tick while scanning or exporting; the windows respond in between.
-priv const SLICE: f64 = 0.06
+/// The longest the window waits on export work each tick, so it keeps answering.
+priv const SLICE: f64 = 0.025
 
 /// A zoom hotkey released sooner than this was a tap: stay zoomed until the next press.
 priv const TAP: f64 = 0.3
@@ -223,6 +253,26 @@ pub struct App {
     login: bool = false
     /// The hotkeys need registering again.
     rekey: bool = true
+    /// The shortcut just saved (flashes green for `flash_ticks` more ticks), or -1.
+    flash: i64 = -1
+    flash_ticks: u64 = 0
+    /// The export just finished (shown with Copy, Show and Open until dismissed), or "".
+    saved: str = ""
+    /// It's on the clipboard.
+    copied: bool = false
+    /// The recording is paused: nothing is recorded and its clock stands still.
+    paused: bool = false
+    /// Times the toolbar has been shown.
+    bar_shows: u64 = 0
+    /// The drawing tools' hotkeys are registered.
+    tool_keys: bool = false
+    /// Esc and Delete are registered for drawing.
+    edit_keys: bool = false
+    /// A text mark being typed at (type_x, type_y), recording pixels.
+    typing: bool = false
+    typed: str = ""
+    type_x: f64 = 0.0
+    type_y: f64 = 0.0
     /// The shortcut waiting for keys (an index into KEY_ROWS), or -1.
     listening: i64 = -1
     /// The global hotkeys are switched off so the keys being set reach Vein.
@@ -361,6 +411,17 @@ fn shell(a: App, mut sh: ui.app.Shell<Win, Msg>) {
             }
             screen_share_private: true
         })
+        if a.typing {
+            // Just below where the text goes (AppKit's y runs up), so the text shows unhidden.
+            let k = a.s.tl.scale
+            let x = a.area[0] + a.type_x / k + a.area[4]
+            let top = a.area[1] + a.area[3] - (a.type_y / k + a.area[5])
+            let y = std.f64.max(top - TEXT_PT[a.width] * 1.3 - 58.0, a.area[1] + 8.0)
+            sh.window_with(.TextBox, "Vein text", ui.app.WindowSpec {
+                kind: .FloatingPanel { size: ui.app.Size.new(340.0, 50.0), origin: .Some(ui.app.Point.new(x.to_f32(), y.to_f32())), close: .Hide }
+                screen_share_private: true
+            })
+        }
     }
     // -- shell: camera --
     // Ticks until the bubble has been placed in the recording that just started.
@@ -375,7 +436,7 @@ fn shell(a: App, mut sh: ui.app.Shell<Win, Msg>) {
     }
     if a.phase is .Scanning || a.phase is .Exporting {
         sh.every("work", std.time.millis(16), .Tick)
-    } else if a.zoom_held || a.listening >= 0 || a.phase is .Counting || (a.home && a.wanted.len() > 0) || thumbs_left(a) {
+    } else if a.zoom_held || a.zoom.is_some() || a.listening >= 0 || a.flash_ticks > 0 || keys_live(a) || a.phase is .Counting || (a.home && a.wanted.len() > 0) || thumbs_left(a) {
         // The zoom key coming up, the countdown's ring, shots and thumbnails arriving.
         sh.every("fast", std.time.millis(30), .Tick)
     } else if a.phase is .Starting || a.phase is .Recording || a.phase is .Stopping {
@@ -395,6 +456,7 @@ fn draw(w: Win, a: App, mut v: ui.View<Msg>) {
         .Picker => draw_marks(a, mut v, true)
         .Canvas => draw_canvas(a, mut v)
         .Palette => draw_palette(a, mut v)
+        .TextBox => draw_text_box(a, mut v)
         .Review => draw_review(a, mut v)
         // -- draw: camera --
 
@@ -419,11 +481,17 @@ fn draw_bar(a: App, mut v: ui.View<Msg>) {
         v.key(.Hotkey { id: HK_SOUND }, ui.Mods {}, .System)
         v.key(.Hotkey { id: HK_TOOLBAR }, ui.Mods {}, .ToggleBar)
         v.key(.Hotkey { id: HK_DRAW }, ui.Mods {}, .Draw)
+        v.key(.Hotkey { id: HK_PAUSE }, ui.Mods {}, .Pause)
+        for i in 0..TOOL_KEYS.len() { v.key(.Hotkey { id: HK_TOOLS + i.to_u32() }, ui.Mods {}, .UseTool { tool: tool_of(i) }) }
+        v.key(.Hotkey { id: HK_EDIT }, ui.Mods {}, .Draw)
+        v.key(.Hotkey { id: HK_EDIT + 1 }, ui.Mods {}, .DeleteMark)
+        v.key(.Hotkey { id: HK_EDIT + 2 }, ui.Mods {}, .DeleteMark)
         let cap = v.style(ui.Style {
             corners: .Capsule, bg: .Some(ui.Color.srgb(20, 20, 23, 0.96)), border_w: 1.0, border: .Some(ui.Color.srgb(255, 255, 255, 0.10))
-            pad: ui.Insets { left: 8.0, right: 8.0, top: 0.0, bottom: 0.0 }, shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: 0.4, animate: true
+            pad: ui.Insets { left: 8.0, right: 8.0, top: 0.0, bottom: 0.0 }, shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: 0.4, animate: true, fade_enter: true, enter_dy: 18.0
         })
-        v.row("pill", ui.Box { w: .Hug, h: .Fixed { pt: 54.0 }, gap: 4.0, align: .Center, style: cap }) { mut v =>
+        // Keyed by how many times it's been shown, so it rises in each time.
+        v.row("pill${a.bar_shows}", ui.Box { w: .Hug, h: .Fixed { pt: 54.0 }, gap: 4.0, align: .Center, style: cap }) { mut v =>
             let live = a.phase is .Recording || a.phase is .Starting
             let rec = v.style(ui.Style {
                 corners: .Capsule, bg: .Some(if live { p.tint } else { p.red }), hover_opacity: .Some(0.88)
@@ -433,16 +501,18 @@ fn draw_bar(a: App, mut v: ui.View<Msg>) {
                 .Idle => ("record.circle.fill", "Record", Msg.Record)
                 .Counting => ("xmark", "Starting in ${count_left(a)}", Msg.CancelPick)
                 .Starting => ("stop.fill", "Starting…", Msg.Record)
-                .Recording => ("stop.fill", clock(a.elapsed), Msg.Record)
+                .Recording => ("stop.fill", if a.paused { "Paused ${clock(a.elapsed)}" } else { clock(a.elapsed) }, Msg.Record)
                 .Stopping => ("hourglass", "Saving…", Msg.Record)
                 .Scanning => ("hourglass", "Scanning ${(a.scan.progress() * 100.0).to_u64()}%", Msg.Record)
                 .Reviewing => ("eye", "Review…", Msg.ShowHome)
                 .Exporting => ("hourglass", "Exporting ${(a.ex.progress() * 100.0).to_u64()}%", Msg.Record)
             }
             v.row("rec", ui.Box { w: .Hug, h: .Fixed { pt: 38.0 }, gap: 8.0, align: .Center, style: rec }) { mut v =>
-                v.on_click(msg)
+                v.on_click(msg.clone())
                 if live {
-                    let dot = v.style(ui.Style { corners: .Circle, bg: .Some(p.red) })
+                    // A slow breath while recording.
+                    let breath = if a.paused { 0.35f32 } else { (0.6 + 0.4 * std.f64.cos(a.elapsed * std.f64.TAU / 1.6)).to_f32() }
+                    let dot = v.style(ui.Style { corners: .Circle, bg: .Some(p.red), opacity: breath, animate: true })
                     v.rect("dot", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: dot })
                     say(mut v, "l", label, 14.0, ui.FACE_SEMIBOLD, p.red)
                     icon(mut v, "i", sym, 12.0, p.red)
@@ -453,6 +523,7 @@ fn draw_bar(a: App, mut v: ui.View<Msg>) {
             }
             bar_rule(mut v, "r1")
             if a.phase is .Recording {
+                tool(mut v, "pause", if a.paused { "play.fill" } else { "pause.fill" }, a.paused, .Pause)
                 tool(mut v, "blur", "eye.slash", a.picking, .Blur)
                 tool(mut v, "draw", "pencil.tip.crop.circle", a.drawing, .Draw)
                 bar_rule(mut v, "r2")
@@ -480,7 +551,10 @@ fn draw_countdown(a: App, mut v: ui.View<Msg>) {
                 if frac > 0.0 { c.arc(o, 94.0, -1.5708, -1.5708 + 6.2832 * frac, ui.canvas.StrokeStyle { width: 6.0, ink: p.red }) }
             }
             v.col("words", ui.Box { w: .Fill, h: .Fill, gap: 2.0, align: .Center, justify: .Center }) { mut v =>
-                say(mut v, "n", "${count_left(a)}", 88.0, ui.FACE_BOLD, p.text)
+                // Each number drops in and fades as the next one comes.
+                let n = count_left(a)
+                let num = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(88.0, ui.FACE_BOLD), fade_enter: true, fade_exit: true, enter_dy: -14.0, animate: true })
+                v.text("n$n", "$n", num)
                 say(mut v, "c", "${combo_label(a.settings.hotkeys.record)} to cancel", 12.0, ui.FACE_MEDIUM, p.muted)
             }
         }
@@ -520,12 +594,17 @@ fn draw_settings(a: App, mut v: ui.View<Msg>, head: ui.StyleId, muted: ui.StyleI
             row_value(mut v, "format", "Format", "MP4", false)
             row_value(mut v, "where", "Saved to", clip(a.out, 50), false)
         }
-        .Shortcuts => section(mut v, "s-keys", "keyboard", "Shortcuts", "Work from any app. Click one, then press the new keys (with ⌃, ⌥ or ⌘).") { mut v =>
+        .Shortcuts => {
+        section(mut v, "s-keys", "keyboard", "Shortcuts", "Work from any app. Click one, then press the new keys (with ⌃, ⌥ or ⌘).") { mut v =>
             for n in 0..KEY_ROWS.len() {
                 let wait = a.listening == n.to_i64()
-                row_key(mut v, "k$n", KEY_ROWS[n], if wait { "Press keys…" } else { combo_label(hotkey(k, n)) }, wait, .SetKey { i: n.to_u32() })
+                row_key(mut v, "k$n", KEY_ROWS[n], if wait { "Press keys…" } else { combo_label(hotkey(k, n)) }, wait, a.flash == n.to_i64() && a.flash_ticks > 0, .SetKey { i: n.to_u32() })
             }
             if a.status.len() > 0 && a.listening >= 0 { row_value(mut v, "why", a.status, "", false) }
+        }
+        section(mut v, "s-draw-keys", "pencil.tip.crop.circle", "While drawing", "Pick a tool from the keyboard while the drawing tools are open.") { mut v =>
+            for i in 0..TOOL_KEYS.len() { row_value(mut v, "d$i", TOOL_NAMES[i], combo_label(TOOL_KEYS[i]), true) }
+        }
         }
         .Appearance => {
             // -- settings: cursor --
@@ -607,6 +686,7 @@ fn draw_marks(a: App, mut v: ui.View<Msg>, picking: bool) {
                 x: e.x, y: e.y, sx: e.start_x, sy: e.start_y
             }) }
         }
+        v.stack("layer", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.canvas("c", size) { mut c, _t =>
             for b in a.s.tl.blurs {
                 if b.end >= a.elapsed { outline(mut c, to_points(a, b.at), ui.Color.srgb(255, 69, 58, 0.9)) }
@@ -624,7 +704,110 @@ fn draw_marks(a: App, mut v: ui.View<Msg>, picking: bool) {
                 if a.live is .Some(l) { stroke(mut c, a, l) }
             }
         }
+        if !picking && a.settings.look.keys.enabled { live_keys(mut v, a) }
+        if !picking {
+            let i: u64 = 0
+            for m in a.s.tl.marks {
+                let edited = a.selected == .Some(i) && a.edit is .Some(_)
+                if m.tool is .Text && m.end > a.elapsed && !edited { text_view(mut v, a, "t$i", m) }
+                i += 1
+            }
+            if a.edit is .Some(e) && e.tool is .Text { text_view(mut v, a, "edit", e) }
+            if a.typing {
+                let k = a.s.tl.scale
+                let draft = Mark {
+                    tool: .Text, pts: [Ink { x: a.type_x, y: a.type_y, t: 0.0 }], rgb: INKS[a.ink], width: TEXT_PT[a.width] * k
+                    start: 0.0, end: OPEN, text: if a.typed.len() > 0 { a.typed.clone() } else { "|" }
+                }
+                text_view(mut v, a, "draft", draft)
+            }
+        }
+        }
     }
+}
+
+/// The keystrokes on screen while recording, as the video will show them (the overlay stays
+/// out of the recording, so they aren't in it twice).
+fn live_keys(mut v: ui.View<Msg>, a: App) {
+    let look = a.settings.look.keys
+    let caps = caps_at(a.s.tl.keys, look, a.elapsed)
+    if caps.len() == 0 { return }
+    // The export sizes the look for a 1080-pixel-high frame.
+    let k = (a.area[3] / 1080.0).to_f32()
+    let top = look.position.contains("top")
+    let across: ui.Align = if look.position.contains("left") { .Start } else if look.position.contains("right") { .End } else { .Center }
+    let m = look.margin.to_f32() * k
+    v.col("keys", ui.Box { w: .Fill, h: .Fill, align: across, justify: if top { .Start } else { .End }, pad: ui.Insets { left: m, right: m, top: m, bottom: m } }) { mut v =>
+        v.row("caps", ui.Box { w: .Hug, gap: look.gap.to_f32() * k, align: .Center }) { mut v =>
+            let fg = key_rgb(look.color, 0xFFFFFF)
+            let bg = key_rgb(look.background, 0x16161A)
+            let rim = key_rgb(look.border_color, 0xFFFFFF)
+            let i: u64 = 0
+            for c in caps {
+                let pose = c.pose(look, a.elapsed)
+                let fade = std.f64.clamp(pose.alpha, 0.0, 1.0).to_f32()
+                let st = v.style(ui.Style {
+                    bg: .Some(rgb(bg, look.opacity.to_f32() * fade)), radius: look.radius.to_f32() * k
+                    border_w: look.border.to_f32() * k, border: .Some(rgb(rim, look.border_opacity.to_f32() * fade))
+                    pad: ui.Insets { left: look.pad_x.to_f32() * k, right: look.pad_x.to_f32() * k, top: look.pad_y.to_f32() * k, bottom: look.pad_y.to_f32() * k }
+                })
+                v.row("c$i", ui.Box { w: .Hug, style: st }) { mut v =>
+                    say(mut v, "l", c.label, look.font_size.to_f32() * k, ui.FACE_MEDIUM, rgb(fg, fade))
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+/// Keystrokes are on screen, or just were: the overlay redraws quickly so they move smoothly.
+fn keys_live(a: App) -> bool {
+    if !(a.phase is .Recording) || !a.settings.look.keys.enabled || a.s.tl.keys.is_empty() { return false }
+    let last = a.s.tl.keys[a.s.tl.keys.len() - 1]
+    a.elapsed - std.f64.max(last.t, last.up) < 4.0
+}
+
+/// A text mark on the overlay, where and as big as the video will show it.
+fn text_view(mut v: ui.View<Msg>, a: App, key: str, m: Mark) {
+    if m.pts.is_empty() { return }
+    let k = a.s.tl.scale
+    let left = (m.pts[0].x / k + a.area[4]).to_f32()
+    let top = (m.pts[0].y / k + a.area[5]).to_f32()
+    v.col(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+        say(mut v, "s", m.text, (m.width / k).to_f32(), ui.FACE_MEDIUM, rgb(m.rgb, 1.0))
+    }
+}
+
+/// The box a text mark is typed in: Enter puts it on screen, Esc drops it.
+fn draw_text_box(a: App, mut v: ui.View<Msg>) {
+    let p = pal()
+    let root = v.style(ui.Style { bg: .Some(ui.Color.srgb(20, 20, 23, 1.0)), pad: ui.Insets { left: 10.0, right: 10.0, top: 8.0, bottom: 8.0 } })
+    v.row("box", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, style: root }) { mut v =>
+        v.key(.Enter, ui.Mods {}, .TextDone)
+        v.key(.Escape, ui.Mods {}, .TextCancel)
+        v.field("txt", "Text", a.typed, ui.FieldSpec { h: .Fixed { pt: 32.0 } }) { move s => .Typed { s } }
+        say(mut v, "hint", "↩", 13.0, ui.FACE_MEDIUM, p.muted)
+    }
+}
+
+/// The text being typed becomes a mark, sized to its letters.
+fn commit_text(mut a: App) needs { Rec, Keys } {
+    if !a.typing { return }
+    a.typing = false
+    let s = a.typed.clone()
+    a.typed = ""
+    if std.text.trim(s).len() == 0 { return }
+    let px = TEXT_PT[a.width] * a.s.tl.scale
+    let w: u32 = 0
+    let h: u32 = 0
+    let none: Vec<u8> = []
+    let _ = Keys.text(std.bytes.of_str(s), std.bytes.of_str(TEXT_FONT), px, mut none, mut w, mut h)
+    // Without the platform's measure (Windows for now), a rough one.
+    let tw = if w > 0 { w.to_f64() } else { px * 0.6 * s.len().to_f64() }
+    let th = if h > 0 { h.to_f64() } else { px * 1.25 }
+    let now = Rec.now()
+    let at = Ink { x: a.type_x, y: a.type_y, t: now }
+    a.s.tl.marks.push(Mark { tool: .Text, pts: [at, Ink { x: at.x + tw, y: at.y + th, t: now }], rgb: INKS[a.ink], width: px, start: now, end: OPEN, text: s })
 }
 
 fn rgb(c: u32, alpha: f32) -> ui.Color {
@@ -689,6 +872,7 @@ fn draw_palette(a: App, mut v: ui.View<Msg>) {
         tool_button(a, mut v, "arrow", "arrow.up.right", .Arrow)
         tool_button(a, mut v, "box", "rectangle", .Box)
         tool_button(a, mut v, "ellipse", "circle", .Ellipse)
+        tool_button(a, mut v, "text", "textformat", .Text)
         tool_button(a, mut v, "select", "cursorarrow", .Select)
         tool_button(a, mut v, "erase", "eraser", .Eraser)
         v.rect("l1", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 1.0 }, style: line })
@@ -737,7 +921,7 @@ fn mark_at(a: App, x: f64, y: f64) -> Option<u64> {
 }
 
 /// A drag on the drawing layer, in overlay points.
-priv fn sketch(mut a: App, start: bool, end: bool, x: f32, y: f32, sx: f32, sy: f32) needs { Rec } {
+priv fn sketch(mut a: App, start: bool, end: bool, x: f32, y: f32, sx: f32, sy: f32) needs { Rec, Keys } {
     let k = a.s.tl.scale
     let px = (x.to_f64() - a.area[4]) * k
     let py = (y.to_f64() - a.area[5]) * k
@@ -770,7 +954,7 @@ priv fn sketch(mut a: App, start: bool, end: bool, x: f32, y: f32, sx: f32, sy: 
                 // A real change ends the old version and starts the edited one.
                 if a.edit is .Some(e) && e != m {
                     retire(mut a, i)
-                    let next = Mark { tool: e.tool, pts: e.pts.clone(), rgb: e.rgb, width: e.width, start: now, end: OPEN }
+                    let next = Mark { tool: e.tool, pts: e.pts.clone(), rgb: e.rgb, width: e.width, start: now, end: OPEN, text: e.text.clone() }
                     a.s.tl.marks.push(next)
                     a.selected = .Some(a.s.tl.marks.len() - 1)
                 }
@@ -781,6 +965,15 @@ priv fn sketch(mut a: App, start: bool, end: bool, x: f32, y: f32, sx: f32, sy: 
         .Eraser => {
             if mark_at(a, px, py) is .Some(i) { retire(mut a, i) }
             a.selected = .None
+        }
+        .Text => {
+            if !start { return }
+            commit_text(mut a)
+            a.selected = .None
+            a.typing = true
+            a.typed = ""
+            a.type_x = (sx.to_f64() - a.area[4]) * k
+            a.type_y = (sy.to_f64() - a.area[5]) * k
         }
         _ => {
             let tool = match a.tool {
@@ -986,6 +1179,9 @@ fn end_zoom(mut a: App) needs { Rec } {
 }
 
 fn stop(mut a: App) needs { Rec, Cam, Keys } {
+    // Stopped while paused, the recording stays paused as it closes, so it ends where the
+    // pause began (the next recording starts unpaused).
+    a.paused = false
     end_zoom(mut a)
     a.drawing = false
     a.live = .None
@@ -1128,6 +1324,7 @@ fn tick(mut a: App) needs { Rec, Media, Ocr, Cam, Keys, Pics, std.sys.Fs } {
             // take ~0.1-0.4 s); move it to a worker task if the windows feel sticky.
             let until = Rec.now() + SLICE
             let done = a.scan.duration == 0.0
+            a.scan.background = true
             while !done && Rec.now() < until {
                 done = a.scan.step() catch {
                     Failed { why } => {
@@ -1135,6 +1332,8 @@ fn tick(mut a: App) needs { Rec, Media, Ocr, Cam, Keys, Pics, std.sys.Fs } {
                         true
                     }
                 }
+                // The frame is being read in the background: look again next tick.
+                if a.scan.waiting { break }
             }
             if done {
                 a.groups = groups(a.scan.found)
@@ -1162,6 +1361,8 @@ fn tick(mut a: App) needs { Rec, Media, Ocr, Cam, Keys, Pics, std.sys.Fs } {
             }
             if done {
                 a.status = "Saved ${a.ex.out}"
+                a.saved = a.ex.out.clone()
+                a.copied = false
                 a.phase = .Idle
                 a.elapsed = 0.0
                 a.ex = Exporter {}
@@ -1220,6 +1421,7 @@ fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Rec, Media, Ocr
         .Tick => {
             tick(mut a)
             if a.listening >= 0 { take_key(mut a) }
+            if a.flash_ticks > 0 { a.flash_ticks -= 1 }
             let k = a.settings.hotkeys
             let live = a.phase is .Recording || a.phase is .Starting
             Rec.menu_update(if live { 1 } else { 0 }, a.elapsed, if a.bar { 1 } else { 0 }, std.bytes.of_str(combo_label(k.record)), std.bytes.of_str(combo_label(k.toolbar)))
@@ -1258,7 +1460,29 @@ fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Rec, Media, Ocr
             Rec.mute(0, if a.system { 0 } else { 1 })
             if a.phase is .Recording { a.status = if a.system { "Sound on" } else { "Sound off" } }
         }
-        .ToggleBar => a.bar = !a.bar
+        .Saved { act } => {
+            let path = a.saved.clone()
+            if path.len() == 0 { return }
+            match act {
+                0 => {
+                    a.copied = Rec.copy_file(std.bytes.of_str(path)) == 1
+                    if !a.copied { a.status = "Couldn't copy the file" }
+                }
+                1 => Rec.open_path(std.bytes.of_str(path), 1)
+                2 => Rec.open_path(std.bytes.of_str(path), 0)
+                _ => a.saved = ""
+            }
+        }
+        .Pause => {
+            if !(a.phase is .Recording) { return }
+            a.paused = !a.paused
+            Rec.pause(if a.paused { 1 } else { 0 })
+            a.status = if a.paused { "Paused: ${combo_label(a.settings.hotkeys.pause)} to resume" } else { "Recording" }
+        }
+        .ToggleBar => {
+            a.bar = !a.bar
+            if a.bar { a.bar_shows += 1 }
+        }
         .HideBar => a.bar = false
         .ShowHome => {
             let page = a.page
@@ -1309,13 +1533,22 @@ fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Rec, Media, Ocr
         .Drag { start, end, x, y, sx, sy } => drag(mut a, start, end, x, y, sx, sy)
         .Draw => {
             if !(a.phase is .Recording) { return }
+            commit_text(mut a)
             a.drawing = !a.drawing
             a.picking = false
             a.live = .None
             a.edit = .None
             a.status = if a.drawing { "Drawing: Esc or ✓ when done" } else { "Recording" }
         }
+        .Typed { s } => a.typed = s.clone()
+        .TextDone => commit_text(mut a)
+        .TextCancel => {
+            a.typing = false
+            a.typed = ""
+        }
+        .FocusText => cmds.focus(ui.key("box").child("txt"))
         .UseTool { tool } => {
+            if !(tool is .Text) { commit_text(mut a) }
             a.tool = tool
             if !(tool is .Select) { a.selected = .None }
         }
@@ -1324,7 +1557,7 @@ fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Rec, Media, Ocr
             // Recolouring the selection is an edit too.
             if a.selected is .Some(s) && selected_mark(a) is .Some(m) && a.phase is .Recording {
                 retire(mut a, s)
-                a.s.tl.marks.push(Mark { tool: m.tool, pts: m.pts.clone(), rgb: INKS[i], width: m.width, start: Rec.now(), end: OPEN })
+                a.s.tl.marks.push(Mark { tool: m.tool, pts: m.pts.clone(), rgb: INKS[i], width: m.width, start: Rec.now(), end: OPEN, text: m.text.clone() })
                 a.selected = .Some(a.s.tl.marks.len() - 1)
             }
         }
@@ -1337,7 +1570,12 @@ fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Rec, Media, Ocr
             for i in 0..a.s.tl.marks.len() { retire(mut a, i) }
             a.selected = .None
         }
-        .Sketch { start, end, x, y, sx, sy } => { if a.drawing && a.phase is .Recording { sketch(mut a, start, end, x, y, sx, sy) } }
+        .Sketch { start, end, x, y, sx, sy } => {
+            if a.drawing && a.phase is .Recording {
+                sketch(mut a, start, end, x, y, sx, sy)
+                if start && a.typing { cmds.after(std.time.millis(120), .FocusText) }
+            }
+        }
         // -- on: cursor --
         .CursorShow => cursor_option(mut a, msg)
         .CursorPress => cursor_option(mut a, msg)
@@ -1375,18 +1613,18 @@ fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Rec, Media, Ocr
 /// Registers the hotkeys from the settings. Returns the combos that didn't parse or were
 /// taken by another app, for the status line.
 /// The Shortcuts tab's rows, in the order `hotkey` numbers them.
-priv const KEY_ROWS: [str; 7] = [
-    "Start or stop recording", "Zoom on the mouse (hold, or tap to stay zoomed)", "Blur a box", "Draw on the screen",
-    "Microphone on or off", "System audio on or off", "Show or hide the toolbar",
+priv const KEY_ROWS: [str; 8] = [
+    "Start or stop recording", "Pause or resume", "Zoom on the mouse (hold, or tap to stay zoomed)", "Blur a box",
+    "Draw on the screen", "Microphone on or off", "System audio on or off", "Show or hide the toolbar",
 ]
 
 fn hotkey(k: Hotkeys, n: u64) -> str {
-    match n { 0 => k.record.clone(), 1 => k.zoom.clone(), 2 => k.blur.clone(), 3 => k.draw.clone(), 4 => k.mic.clone(), 5 => k.sound.clone(), _ => k.toolbar.clone() }
+    match n { 0 => k.record.clone(), 1 => k.pause.clone(), 2 => k.zoom.clone(), 3 => k.blur.clone(), 4 => k.draw.clone(), 5 => k.mic.clone(), 6 => k.sound.clone(), _ => k.toolbar.clone() }
 }
 
 fn set_hotkey(mut k: Hotkeys, n: u64, c: str) {
     let c = c.clone()
-    match n { 0 => k.record = c, 1 => k.zoom = c, 2 => k.blur = c, 3 => k.draw = c, 4 => k.mic = c, 5 => k.sound = c, _ => k.toolbar = c }
+    match n { 0 => k.record = c, 1 => k.pause = c, 2 => k.zoom = c, 3 => k.blur = c, 4 => k.draw = c, 5 => k.mic = c, 6 => k.sound = c, _ => k.toolbar = c }
 }
 
 fn stop_listening(mut a: App) needs { Rec } {
@@ -1430,6 +1668,8 @@ fn take_key(mut a: App) needs { Rec, std.sys.Fs, std.sys.Env } {
     set_hotkey(mut keep.hotkeys, n, c.clone())
     set_hotkey(mut a.settings.hotkeys, n, c)
     save_settings(keep) catch { std.sys.IoError { path, .. } => a.status = "can't write $path" }
+    a.flash = n.to_i64()
+    a.flash_ticks = 40
     stop_listening(mut a)
 }
 
@@ -1437,12 +1677,12 @@ test "every shortcut row reads and writes its own hotkey" {
     let k = Hotkeys {}
     for n in 0..KEY_ROWS.len() { set_hotkey(mut k, n, "cmd+$n") }
     for n in 0..KEY_ROWS.len() { assert hotkey(k, n) == "cmd+$n" }
-    assert k.record == "cmd+0" && k.zoom == "cmd+1" && k.toolbar == "cmd+6"
+    assert k.record == "cmd+0" && k.pause == "cmd+1" && k.zoom == "cmd+2" && k.toolbar == "cmd+7"
 }
 
 fn register_hotkeys(mut w: ui.Window, k: Hotkeys) -> str needs { ui.WindowHost } {
     for id in 1..HK_COUNT + 1 { let _ = w.unregister_hotkey(id) }
-    let combos = [k.record.clone(), k.blur.clone(), k.zoom.clone(), k.mic.clone(), k.sound.clone(), k.toolbar.clone(), k.draw.clone()]
+    let combos = [k.record.clone(), k.blur.clone(), k.zoom.clone(), k.mic.clone(), k.sound.clone(), k.toolbar.clone(), k.draw.clone(), k.pause.clone()]
     let bad = ""
     for i in 0..combos.len() {
         let c = parse_combo(combos[i])
@@ -1463,8 +1703,10 @@ pub fn run_app(background: bool) -> u8 needs { ui.WindowHost, Rec, Media, Ocr, C
     a.status = why
     a.login = login_on()
     a.settings_file = settings_path()
-    // For screenshots while developing: VEIN_PAGE=recordings|presets|settings, VEIN_TAB=<n>.
+    // For screenshots while developing: VEIN_PAGE=recordings|presets|settings, VEIN_TAB=<n>,
+    // VEIN_SAVED=<a file> (the export notice).
     let page = std.sys.Env.var("VEIN_PAGE") ?? ""
+    a.saved = std.sys.Env.var("VEIN_SAVED") ?? ""
     if page == "recordings" { a.page = .Recordings } else if page == "presets" { a.page = .Presets } else if page == "settings" { a.page = .Settings }
     let tabs: Vec<Tab> = [.General, .Recording, .Audio, .Camera, .Output, .Shortcuts, .Appearance]
     a.tab = tabs[std.num.min(std.num.parse_u64(std.sys.Env.var("VEIN_TAB") ?? "0") ?? 0, 6)]
@@ -1481,6 +1723,33 @@ pub fn run_app(background: bool) -> u8 needs { ui.WindowHost, Rec, Media, Ocr, C
         if a.listening >= 0 && !a.keys_off && r.is_open(.Bar) {
             a.keys_off = true
             let _ = r.with_window(.Bar) { mut w => for id in 1..HK_COUNT + 1 { let _ = w.unregister_hotkey(id) } }
+        }
+        // The tool keys only while drawing, so ⌘T and the rest stay other apps' the rest of the time.
+        let want_tools = a.drawing && a.phase is .Recording
+        if want_tools != a.tool_keys && r.is_open(.Bar) {
+            a.tool_keys = want_tools
+            let _ = r.with_window(.Bar) { mut w =>
+                for i in 0..TOOL_KEYS.len() {
+                    let id = HK_TOOLS + i.to_u32()
+                    let _ = w.unregister_hotkey(id)
+                    if want_tools {
+                        if parse_combo(TOOL_KEYS[i]) is .Some(c) { let _ = w.register_hotkey(id, c.code, c.mods) }
+                    }
+                }
+            }
+        }
+        // Not while typing: the text box needs Esc and Delete itself.
+        let want_edit = want_tools && !a.typing
+        if want_edit != a.edit_keys && r.is_open(.Bar) {
+            a.edit_keys = want_edit
+            let win = std.os.target() is .Windows
+            let _ = r.with_window(.Bar) { mut w =>
+                for i in 0..EDIT_KEYS_MAC.len() {
+                    let id = HK_EDIT + i.to_u32()
+                    let _ = w.unregister_hotkey(id)
+                    if want_edit { let _ = w.register_hotkey(id, if win { EDIT_KEYS_WIN[i] } else { EDIT_KEYS_MAC[i] }, ui.Mods {}) }
+                }
+            }
         }
         if a.rekey && r.is_open(.Bar) {
             a.rekey = false

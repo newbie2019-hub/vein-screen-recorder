@@ -792,3 +792,34 @@ int32_t vein_key_captured(uint32_t *mods) {
     }
     return -1;
 }
+
+/* Pausing. ponytail: on Windows the clock and the frames aren't paused yet: the recording
+ * keeps going, so pause is a no-op until capture_win.c drops and retimes like capture_mac.m. */
+static int g_paused_win;
+void vein_rec_pause(uint32_t on) { g_paused_win = on != 0; }
+uint32_t vein_rec_paused(void) { return g_paused_win ? 1u : 0u; }
+
+#include <shlobj.h> /* DROPFILES */
+
+/* Puts the file on the clipboard as a file (CF_HDROP), as Explorer's Copy does. 1 on success. */
+uint32_t vein_copy_file(const uint8_t *path, uint64_t len) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)path, (int)len, NULL, 0);
+    if (n <= 0) return 0;
+    SIZE_T bytes = sizeof(DROPFILES) + ((SIZE_T)n + 2) * sizeof(WCHAR);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
+    if (!mem) return 0;
+    DROPFILES *df = (DROPFILES *)GlobalLock(mem);
+    df->pFiles = sizeof(DROPFILES);
+    df->fWide = TRUE;
+    WCHAR *names = (WCHAR *)((char *)df + sizeof(DROPFILES));
+    MultiByteToWideChar(CP_UTF8, 0, (const char *)path, (int)len, names, n);
+    for (int i = 0; i < n; i++) if (names[i] == L'/') names[i] = L'\\';
+    GlobalUnlock(mem);
+    if (!OpenClipboard(NULL)) { GlobalFree(mem); return 0; }
+    EmptyClipboard();
+    int ok = SetClipboardData(CF_HDROP, mem) != NULL;
+    CloseClipboard();
+    if (!ok) GlobalFree(mem);
+    return ok ? 1 : 0;
+}
+

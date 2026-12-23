@@ -19,6 +19,9 @@ int64_t vein_ocr_current(uint8_t *out, uint64_t cap) {
     return -2;
 }
 
+int64_t vein_ocr_start(void) { return -2; }
+int64_t vein_ocr_poll(uint8_t *out, uint64_t cap) { (void)out; (void)cap; return -2; }
+
 // ---- the camera (camera_mac.m: AVFoundation; Media Foundation here) ----
 // Past `available`, these mirror the functions the camera feature binds; with no camera none
 // of them has anything to do.

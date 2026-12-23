@@ -44,6 +44,13 @@ static double g_last_x = -1, g_last_y = -1, g_last_b = -1;
 
 static double host_now(void) { return CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())); }
 
+// Pausing: while g_paused, frames, sound and the cursor are dropped; afterwards every time has
+// the paused seconds (g_paused_for) taken off, so the recording carries on without a gap.
+static _Atomic int g_paused;
+static double g_paused_at, g_paused_for;
+// Seconds into the recording at host-clock time `host`.
+static double rec_time(double host) { return host - g_t0 - g_paused_for; }
+
 static void finish_on_queue(void) {
     int r = vsrc_close();
     g_stream = nil;
@@ -62,6 +69,7 @@ static int av_fmt(const AudioStreamBasicDescription *d) {
 }
 
 static void push_audio(int kind, CMSampleBufferRef sb) {
+    if (atomic_load(&g_paused)) return;
     if (atomic_load(&g_mute[kind])) return;  // source.c fills the gap with silence
     const AudioStreamBasicDescription *d =
         CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(sb));
@@ -74,7 +82,7 @@ static void push_audio(int kind, CMSampleBufferRef sb) {
                    sb, NULL, abl, need, NULL, NULL, kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &bb) == noErr) {
         const uint8_t *planes[8] = {0};
         for (UInt32 i = 0; i < abl->mNumberBuffers && i < 8; i++) planes[i] = abl->mBuffers[i].mData;
-        double secs = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb)) - g_t0;
+        double secs = rec_time(CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb)));
         if (vsrc_audio(kind, planes, (int)CMSampleBufferGetNumSamples(sb), (int)d->mChannelsPerFrame,
                        (int)d->mSampleRate, av_fmt(d), secs) < 0) g_err = 1;
     }
@@ -92,8 +100,8 @@ static void push_audio(int kind, CMSampleBufferRef sb) {
     NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(atts, 0);
     if ([info[SCStreamFrameInfoStatus] integerValue] != SCFrameStatusComplete) return;
     CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sb);
-    if (!pb) return;
-    double secs = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb)) - g_t0;
+    if (!pb || atomic_load(&g_paused)) return;
+    double secs = rec_time(CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb)));
     CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
     int r = vsrc_video(CVPixelBufferGetBaseAddressOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
                        CVPixelBufferGetBaseAddressOfPlane(pb, 1), CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
@@ -137,6 +145,7 @@ static void sample_cursor(void) {
     if (CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft)) b += 1;
     if (CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonRight)) b += 2;
     if (x == g_last_x && y == g_last_y && b == g_last_b) return;
+    if (atomic_load(&g_paused)) return;
     g_last_x = x;
     g_last_y = y;
     g_last_b = b;
@@ -148,7 +157,7 @@ static void sample_cursor(void) {
         g_cur_cap = cap;
     }
     double *s = g_cur + g_cur_len;
-    s[0] = host_now() - g_t0;
+    s[0] = rec_time(host_now());
     s[1] = x;
     s[2] = y;
     s[3] = b;
@@ -234,6 +243,8 @@ static void begin(SCShareableContent *content) {
     ok = ok && [g_stream addStreamOutput:g_out type:SCStreamOutputTypeMicrophone sampleHandlerQueue:g_q error:nil];
     if (!ok) { vsrc_close(); atomic_store(&g_state, -20); return; }
     g_t0 = host_now();
+    g_paused_for = 0;
+    atomic_store(&g_paused, 0);
     [g_stream startCaptureWithCompletionHandler:^(NSError *e) {
         if (e) {
             NSLog(@"vein: %@", e);
@@ -431,7 +442,23 @@ void vein_rec_size(uint32_t *w, uint32_t *h) {
 }
 
 // Seconds since capture started, on the same clock as the video timestamps.
-double vein_rec_now(void) { return host_now() - g_t0; }
+double vein_rec_now(void) { return rec_time(atomic_load(&g_paused) ? g_paused_at : host_now()); }
+
+// Pauses (1) or resumes (0) the recording; the clock stands still while paused.
+void vein_rec_pause(uint32_t on) {
+    if (on && !atomic_load(&g_paused)) {
+        g_paused_at = host_now();
+        atomic_store(&g_paused, 1);
+    } else if (!on && atomic_load(&g_paused)) {
+        g_paused_for += host_now() - g_paused_at;
+        atomic_store(&g_paused, 0);
+    }
+}
+
+uint32_t vein_rec_paused(void) { return atomic_load(&g_paused) ? 1 : 0; }
+
+// For the camera: its frames are retimed by the same amount.
+double vein_rec_paused_for(void) { return g_paused_for; }
 
 // Source pixels per screen point (2 on Retina). The drawn cursor is sized from it.
 double vein_rec_scale(void) { return g_scale; }
@@ -484,6 +511,16 @@ void vein_open_path(const uint8_t *path, uint64_t len, uint32_t reveal) {
     NSURL *u = [NSURL fileURLWithPath:p];
     if (reveal) [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[u]];
     else [NSWorkspace.sharedWorkspace openURL:u];
+}
+
+// Puts the file on the clipboard, as Finder's Copy does: it pastes as the file into Messages,
+// Slack, Mail and Finder. 1 on success.
+uint32_t vein_copy_file(const uint8_t *path, uint64_t len) {
+    NSString *p = [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding];
+    if (!p) return 0;
+    NSPasteboard *pb = NSPasteboard.generalPasteboard;
+    [pb clearContents];
+    return [pb writeObjects:@[[NSURL fileURLWithPath:p]]] ? 1 : 0;
 }
 
 // The app's stderr goes to ~/Library/Logs/Vein/vein.log, so macOS framework chatter ("Audio
