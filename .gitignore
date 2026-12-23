@@ -11,3 +11,4 @@ third_party/
 dist/
 .b2-link-*/
 .DS_Store
+assets/icon/old-drop-1024.png
