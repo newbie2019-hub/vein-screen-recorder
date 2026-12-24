@@ -344,6 +344,30 @@ pub fn ZoomLook.outline(z: ZoomLook, tl: Timeline, s: Span, t: f64) -> Rect {
     Rect { x: at.x - at.half, y: at.y - at.half, w: 2.0 * at.half, h: 2.0 * at.half }
 }
 
+/// While recording, a Circle or Square zoom shows its lens on screen, right on the mouse, with
+/// the border and shadow it has in the video (the video's own lens follows the smoothed path).
+/// A Full zoom, or no lens on this OS, is outlined on the overlay instead.
+pub fn show_lens(mut a: App) needs { Rec } {
+    let l = a.settings.look.zoom
+    let tl = a.s.tl
+    let k = tl.scale
+    let on = a.phase is .Recording && !(l.style is .Full) && tl.width > 0.0 && k > 0.0
+    if !on || a.zoom is .None {
+        if a.lens_live { let _ = Rec.lens(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0) }
+        a.lens_live = false
+        return
+    }
+    let z = a.zoom ?? return
+    let mouse = if tl.cursor.len() > 0 { path_at(tl.cursor, a.elapsed + 1.0) } else { lens_focus(tl, z, a.elapsed) }
+    let d = l.side(tl.width.to_u64(), tl.height.to_u64())
+    let at = l.aim(mouse, lens_open(z, a.elapsed), d, tl.width, tl.height, tl.width, tl.height)
+    let half = at.half / k
+    // Recording pixels -> overlay points (y down) -> screen points (AppKit's, y up).
+    let x = a.area[0] + at.x / k + a.area[4] - half
+    let y = a.area[1] + a.area[3] - (at.y / k + a.area[5] + half)
+    a.lens_live = Rec.lens(1, x, y, 2.0 * half, at.round / k, at.alpha, at.sx.to_f64(), at.sy.to_f64(), at.side.to_f64(), l.border_width, cam_rgb(l.border), l.shadow.size, l.shadow.opacity, l.shadow.y) == 1
+}
+
 /// The Settings page's zoom section.
 pub fn draw_zoom_settings(a: App, mut v: ui.View<Msg>, head: ui.StyleId, muted: ui.StyleId) {
     let z = a.settings.look.zoom

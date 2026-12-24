@@ -21,6 +21,7 @@ extern service Rec {
     fn pause(on: u32) = "vein_rec_pause"
     fn copy_file(path: [u8]) -> u32 = "vein_copy_file"
     fn paused() -> u32 = "vein_rec_paused"
+    fn lens(on: u32, x: f64, y: f64, side: f64, round: f64, alpha: f64, sx: f64, sy: f64, sside: f64, border: f64, rgb: u32, shadow: f64, shadow_alpha: f64, shadow_dy: f64) -> u32 = "vein_rec_lens"
     fn key_captured(mut mods: u32) -> i32 = "vein_key_captured"
     fn stop() -> i32 = "vein_rec_stop"
     fn state() -> i32 = "vein_rec_state"

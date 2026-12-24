@@ -96,7 +96,7 @@ pub const KEYS_ACCESS: str = "Keystrokes need permission: allow Vein (or the ter
 /// Seconds a cap takes to settle after its key is pressed again.
 priv const KEY_SETTLE: f64 = 0.14
 
-priv const KEY_PLACES: [str; 6] = ["bottom", "bottom-left", "bottom-right", "top", "top-left", "top-right"]
+pub const KEY_PLACES: [str; 6] = ["bottom", "bottom-left", "bottom-right", "top", "top-left", "top-right"]
 
 /// The position after this one, for a button that cycles through them.
 pub fn KeysLook.next_position(k: KeysLook) -> str {
@@ -211,7 +211,9 @@ pub fn KeyLog.begin(look: KeysLook) -> KeyLog needs { Keys } {
 /// Keeps Vein's hotkeys out of the recording's keys.
 pub fn KeyLog.hide(mut k: KeyLog, h: Hotkeys) {
     for s in [h.record.clone(), h.blur.clone(), h.zoom.clone(), h.draw.clone(), h.mic.clone(), h.sound.clone(), h.toolbar.clone()] {
-        let c = parse_combo(s) ?? continue
+        // Keys arrive as macOS key codes with ⌘⌥⌃ on every OS (`keys_win.c` translates), so
+        // the hotkeys are read that way here, not as the OS registers them.
+        let c = parse_combo_on(s, false) ?? continue
         let m = (if c.mods.cmd { MOD_CMD } else { 0 }) | (if c.mods.shift { MOD_SHIFT } else { 0 }) | (if c.mods.opt { MOD_OPT } else { 0 }) | (if c.mods.ctrl { MOD_CTRL } else { 0 })
         k.own.push(KeyChord { code: c.code, mods: m })
     }

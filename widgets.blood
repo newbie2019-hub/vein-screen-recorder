@@ -130,6 +130,55 @@ pub fn choice(mut v: ui.View<Msg>, key: str, value: str, msg: Msg) {
     }
 }
 
+/// A drop-down: shows `opts[at]`; a click opens the list under it (`Msg.Menu`), and picking
+/// one sends `Msg.Choose`.
+pub fn dropdown(mut v: ui.View<Msg>, key: str, opts: Vec<str>, at: u64, open: bool) {
+    let p = pal()
+    let st = v.style(ui.Style {
+        bg: .Some(if open { ui.Color.srgb(44, 44, 49, 1.0) } else { p.raised }), hover_bg: .Some(ui.Color.srgb(44, 44, 49, 1.0))
+        border_w: 1.0, border: .Some(if open { p.rim } else { p.line }), radius: 8.0
+        hover_border: .Some(ui.Color.srgb(255, 255, 255, 0.16)), pressed_opacity: .Some(0.7)
+        pad: ui.Insets { left: 12.0, right: 10.0, top: 0.0, bottom: 0.0 }, animate: true
+    })
+    // A stack only as tall as the button: the open list spills out under it, over the rows
+    // below, instead of pushing them down.
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 } }) { mut v =>
+        v.row("at", ui.Box { w: .Fill, justify: .End }) { mut v =>
+            v.row("trigger", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 10.0, align: .Center, style: st }) { mut v =>
+                v.on_click(.Menu { key: key.clone() })
+                say(mut v, "value", if at < opts.len() { opts[at].clone() } else { "" }, 13.0, ui.FACE_REGULAR, p.text)
+                icon(mut v, "chev", if open { "chevron.up" } else { "chevron.down" }, 10.0, p.muted)
+            }
+        }
+        if open {
+            v.col("drop", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0, right: 0.0, top: 34.0, bottom: 0.0 } }) { mut v => menu_list(mut v, key, opts, at) }
+        }
+    }
+}
+
+/// The open list of a drop-down, floating over what's under it; the chosen one has a tick.
+pub fn menu_list(mut v: ui.View<Msg>, key: str, opts: Vec<str>, at: u64) {
+    let p = pal()
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(30, 30, 34, 1.0)), border_w: 1.0, border: .Some(ui.Color.srgb(255, 255, 255, 0.12)), radius: 10.0
+        pad: ui.Insets.all(4.0), shadow_blur: 18.0, shadow_dy: 8.0, shadow_alpha: 0.5
+        overlay: true, blocks_input: false, fade_enter: true, enter_dy: -4.0, animate: true
+    })
+    v.col("menu", ui.Box { w: .Hug, min_w: 190.0, gap: 1.0, style: st }) { mut v =>
+        for i in 0..opts.len() {
+            let on = i == at
+            let row = v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.tint), pressed_opacity: .Some(0.75), pad: ui.Insets { left: 8.0, right: 12.0, top: 0.0, bottom: 0.0 } })
+            v.row("o$i", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center, style: row }) { mut v =>
+                v.on_click(.Choose { key: key.clone(), i })
+                v.col("tick", ui.Box { w: .Fixed { pt: 14.0 }, align: .Center }) { mut v =>
+                    if on { icon(mut v, "i", "checkmark", 11.0, p.red) }
+                }
+                say(mut v, "l", opts[i], 13.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, p.text)
+            }
+        }
+    }
+}
+
 /// A small quiet button with an optional icon.
 pub fn ghost(mut v: ui.View<Msg>, key: str, sym: str, label: str, msg: Msg) {
     let p = pal()
@@ -231,13 +280,14 @@ pub fn row_switch(mut v: ui.View<Msg>, key: str, title: str, sub: str, on: bool,
     }
 }
 
-/// A settings row with a choice that steps through its options.
-pub fn row_choice(mut v: ui.View<Msg>, key: str, title: str, sub: str, value: str, msg: Msg) {
+/// A settings row with a drop-down; `menu_of` gives its options.
+pub fn row_menu(a: App, mut v: ui.View<Msg>, key: str, title: str, sub: str) {
+    let (opts, at, _next) = menu_of(a, key)
     v.col(key, ui.Box { gap: 0.0 }) { mut v =>
         rule(mut v, "rule", false)
         v.row("row", ui.Box { gap: 16.0, align: .Center, pad: ROW_PAD }) { mut v =>
             row_words(mut v, title, sub)
-            choice(mut v, "choice", value, msg)
+            dropdown(mut v, key, opts, at, a.menu == key)
         }
     }
 }
@@ -346,4 +396,42 @@ test "a picture fits its box without changing shape" {
     assert fit(1920.0, 1080.0, 480.0, 400.0) == (480.0, 270.0)
     assert fit(1000.0, 2000.0, 300.0, 300.0) == (150.0, 300.0)
     assert fit(0.0, 0.0, 10.0, 20.0) == (10.0, 20.0)
+}
+
+priv struct MenuProbe {
+    last: str = ""
+}
+
+priv fn menu_probe_draw(s: MenuProbe, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fixed(400.0), h: .Fixed(300.0) }) { mut v =>
+        v.row("r1", ui.Box { w: .Fill, h: .Fixed(40.0), justify: .End }) { mut v =>
+            dropdown(mut v, "dd", ["One", "Two", "Three"], 0, true)
+        }
+        v.row("r2", ui.Box { w: .Fill, h: .Fixed(120.0) }) { mut v => v.on_click(.Tick) }
+    }
+}
+
+priv fn menu_probe_on(mut s: MenuProbe, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.last = match msg { .Choose { key, i } => "$key:$i", .Tick => "under", _ => "other" }
+    cmds
+}
+
+test "an open drop-down's list sits over the row below and takes its clicks" {
+    let s = MenuProbe {}
+    let w = ui.Scene.open<Msg>(64, 400.0, 300.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, menu_probe_draw)
+    let row = ui.Id.root().child("root").child("r1").child("dd").child("drop").child("menu").child("o2")
+    let .Some(ix) = w.slab.shown.find(row) else { assert false; return }
+    let r = w.slab.shown.presented[ix]
+    // The third option is below the 40 pt row, over r2: the list didn't push r2 down.
+    let under = w.slab.shown.find(ui.Id.root().child("root").child("r2")) ?? 0
+    assert r.y > 40.0 && w.slab.shown.presented[under].y == 40.0
+    let x = r.x + 20.0
+    let y = r.y + r.h / 2.0
+    w.input_with(mut s, .Move { x, y }, menu_probe_draw, menu_probe_on)
+    w.input_with(mut s, .Down { x, y }, menu_probe_draw, menu_probe_on)
+    w.input_with(mut s, .Up { x, y }, menu_probe_draw, menu_probe_on)
+    assert s.last == "dd:2"
 }

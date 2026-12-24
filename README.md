@@ -28,7 +28,8 @@ Recording permission (and Microphone, Camera and Input Monitoring for those feat
   zoomed. Zoom the whole video, or put a round or square magnifier over it.
 - **Blur secrets.** Drag a blur box while recording. After you stop, Vein reads the screen
   (text recognition, on device) to find emails, API keys, tokens, card numbers and passwords,
-  and you review the finds before export.
+  and you review the finds before export. In Settings → Recording you can have it blur every
+  find without asking, or not look at all.
 - **Draw on the screen.** Pen, line, arrow, box, ellipse and text in six colours. Select to
   move, resize, recolour or delete. Drawings play back in the video as you drew them.
 - **Camera bubble** you drag and resize on screen: circle, rounded square or 16:9, mirrored

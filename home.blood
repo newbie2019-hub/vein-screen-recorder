@@ -1,11 +1,11 @@
-// The main window: a header, the sidebar (Record, Recordings, Presets, Settings) and its pages.
+// The main window: a header, the sidebar (Record, Recordings, Settings) and its pages.
 // The Record page previews what will be recorded (live shots of displays and windows, taken
 // by `capture_mac.m` and uploaded in `run_app`) beside the audio, camera, quality and
 // countdown options. On macOS the window's own buttons sit over the header's left end; on
 // Windows they're in the native title bar above it.
 namespace vein
 
-/// The export presets, in the order the Presets page shows them.
+/// The export presets, in the order the Quality drop-downs list them.
 pub const PRESETS: [str; 4] = ["share", "small", "smooth", "sharp"]
 
 pub fn preset_title(name: str) -> str {
@@ -87,13 +87,12 @@ pub fn draw_home(a: App, mut v: ui.View<Msg>) {
             let page = v.style(ui.Style { pad: ui.Insets { left: 30.0, right: 30.0, top: 26.0, bottom: 22.0 } })
             v.col("page", ui.Box { w: .Fill, h: .Fill, style: page }) { mut v =>
                 // Keyed by page, so a new page fades and rises in.
-                let name = match a.page { .Record => "rec", .Recordings => "lib", .Presets => "pre", .Settings => "set" }
+                let name = match a.page { .Record => "rec", .Recordings => "lib", .Settings => "set" }
                 let rise = arrive(mut v, 10.0)
                 v.col("p-$name", ui.Box { w: .Fill, h: .Fill, gap: 20.0, style: rise }) { mut v =>
                     match a.page {
                         .Record => draw_record_page(a, mut v)
                         .Recordings => draw_recordings_page(a, mut v)
-                        .Presets => draw_presets_page(a, mut v)
                         .Settings => draw_settings_page(a, mut v)
                     }
                 }
@@ -173,7 +172,6 @@ fn draw_sidebar(a: App, mut v: ui.View<Msg>) {
             }
             nav(a, mut v, "n-rec", "record.circle", "Record", .Record)
             nav(a, mut v, "n-lib", "play.rectangle", "Recordings", .Recordings)
-            nav(a, mut v, "n-pre", "square.stack.3d.up", "Presets", .Presets)
             nav(a, mut v, "n-set", "gearshape", "Settings", .Settings)
             v.spacer("fill", .Fill, .Fill)
             let q = v.style(ui.Style { radius: 8.0, hover_bg: .Some(p.hover), pad: ui.Insets { left: 12.0, right: 10.0, top: 0.0, bottom: 0.0 } })
@@ -312,7 +310,19 @@ fn option(mut v: ui.View<Msg>, key: str, sym: str, title: str, sub: str, on: boo
             say(mut v, "t", title, 13.5, ui.FACE_SEMIBOLD, p.text)
             say(mut v, "s", sub, 11.5, ui.FACE_REGULAR, p.muted)
         }
-        if value.len() > 0 { icon(mut v, "c", "chevron.up.chevron.down", 11.0, p.muted) } else { pill(mut v, "pill", on, msg) }
+        if value.len() > 0 { icon(mut v, "c", if value == "open" { "chevron.up" } else { "chevron.down" }, 11.0, p.muted) } else { pill(mut v, "pill", on, msg) }
+    }
+}
+
+/// An option card that opens drop-down `menu` (see `menu_of`) under it.
+fn option_menu(a: App, mut v: ui.View<Msg>, key: str, menu: str, sym: str, title: str, sub: str) {
+    let open = a.menu == menu
+    v.stack("$key-wrap", ui.Box { w: .Fill, h: .Fixed { pt: 60.0 } }) { mut v =>
+        option(mut v, key, sym, title, sub, false, if open { "open" } else { "x" }, .Menu { key: menu.clone() })
+        if open {
+            let (opts, at, _) = menu_of(a, menu)
+            v.col("drop", ui.Box { w: .Fill, align: .End, pad: ui.Insets { left: 0.0, right: 0.0, top: 64.0, bottom: 0.0 } }) { mut v => menu_list(mut v, menu, opts, at) }
+        }
     }
 }
 
@@ -351,8 +361,8 @@ fn draw_record_page(a: App, mut v: ui.View<Msg>) {
             let cam = a.settings.look.camera.enabled
             option(mut v, "o-cam", "web.camera", "Camera", if cam { "On" } else { "Off" }, cam, "", .Camera { act: .Toggle })
             let pr = a.settings.preset
-            option(mut v, "o-q", "slider.horizontal.3", "Quality", "${preset_title(pr)} · ${preset_short(pr)}", false, "x", .NextPreset)
-            option(mut v, "o-cd", "timer", "Countdown", countdown_label(a.settings.countdown), false, "x", .Countdown)
+            option_menu(a, mut v, "o-q", "preset", "slider.horizontal.3", "Quality", "${preset_title(pr)} · ${preset_short(pr)}")
+            option_menu(a, mut v, "o-cd", "count", "timer", "Countdown", countdown_label(a.settings.countdown))
         }
     }
     v.row("modes", ui.Box { gap: 14.0 }) { mut v =>
@@ -463,37 +473,6 @@ fn draw_recordings_page(a: App, mut v: ui.View<Msg>) {
     }
 }
 
-fn draw_presets_page(a: App, mut v: ui.View<Msg>) {
-    let p = pal()
-    page_title(mut v, "square.stack.3d.up", "Presets", "How recordings are exported. The one you pick is used from the next export.")
-    let cols: [ui.GridTrack; 2] = [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]
-    v.grid("grid", ui.Box { w: .Fill, gap: 14.0 }, cols) { mut v =>
-        for i in 0..PRESETS.len() {
-            let name = PRESETS[i]
-            let on = a.settings.preset == name
-            let st = card_style(mut v, on)
-            v.stack("p$i", ui.Box { style: st }) { mut v =>
-                v.on_click(.UsePreset { i })
-                v.row("in", ui.Box { gap: 14.0, align: .Center, pad: ui.Insets.all(18.0) }) { mut v =>
-                    tile(mut v, "tile", preset_icon(name), 42.0)
-                    v.col("words", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                        say(mut v, "t", preset_title(name), 15.0, ui.FACE_SEMIBOLD, p.text)
-                        say(mut v, "d", preset_detail(name), 12.0, ui.FACE_MEDIUM, p.muted)
-                        say(mut v, "a", preset_about(name), 12.0, ui.FACE_REGULAR, p.faint)
-                    }
-                }
-                if on {
-                    v.row("tick", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Start, pad: ui.Insets.all(10.0) }) { mut v =>
-                        let dot = v.style(ui.Style { corners: .Circle, bg: .Some(p.red) })
-                        v.col("dot", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: dot }) { mut v =>
-                            icon(mut v, "i", "checkmark", 9.0, p.text)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
 
 fn subnav(a: App, mut v: ui.View<Msg>, key: str, sym: str, label: str, tab: Tab) {
     let p = pal()

@@ -415,6 +415,15 @@ pub fn Backdrop.next(mut b: Backdrop) {
     if i < n { b.gradient = GRADIENTS[i].clone() } else if i == n { b.gradient = "custom" }
 }
 
+/// The styles `next` steps through, in its order, for the Settings drop-down.
+pub fn Backdrop.styles(b: Backdrop) -> Vec<str> {
+    let out: Vec<str> = [l.clone() for l in LABELS]
+    out.push("Custom gradient")
+    out.push("Colour")
+    if b.image.len() > 0 { out.push("Your picture") }
+    out
+}
+
 /// The style's name for the Settings button.
 pub fn Backdrop.label(b: Backdrop) -> str {
     if b.kind == "image" {
@@ -439,7 +448,7 @@ pub fn draw_backdrop_settings(a: App, mut v: ui.View<Msg>, head: ui.StyleId, mut
     let b = a.settings.look.background
     section(mut v, "s-bg", "photo.on.rectangle", "Background", "A backdrop behind the recording, with padding, rounded corners and a shadow.") { mut v =>
         row_switch(mut v, "bg-on", "Background", "Colour, corners, shadow and shape are in settings.json", b.enabled, .Background { edit: .Toggle })
-        row_choice(mut v, "bg-style", "Style", "Six gradients, your own colours or a picture", b.label(), .Background { edit: .Next })
+        row_menu(a, mut v, "bg-style", "Style", "Six gradients, your own colours or a picture")
         let pads: Vec<str> = ["Small", "Medium", "Large"]
         row_segments(mut v, "bg-pad", "Padding", "Space around the recording", pads, b.pad()) { i => Msg.Background { edit: .Pad { i } } }
         row_button(mut v, "bg-image", "Picture", if b.image.len() > 0 { clip(b.image, 48) } else { "Use an image of your own" }, "Choose…", .Background { edit: .Image })

@@ -11,9 +11,12 @@ same C functions:
 
 | File | What it is |
 |---|---|
-| `capture_win.c` | Recording: the same `vein_rec_*`, `vein_key_down`, `vein_exe_path` and `vein_open_path` functions as `capture_mac.m` |
+| `capture_win.c` | Recording, the list of displays and windows and their pictures, the microphone's name: the same `vein_rec_*`, `vein_key_*`, `vein_mic_name`, `vein_exe_path` and `vein_open_path` functions as `capture_mac.m` |
 | `nv12.h` | The BGRA → NV12 conversion `capture_win.c` uses |
-| `stubs_win.c` | Everything not built for Windows yet, answering "not available" |
+| `keys_win.c`, `keycodes_win.h` | Keystrokes for the keystroke display, and the text drawn into exports (`keys_mac.m`'s functions) |
+| `tray_win.c` | The tray icon and its menu (`capture_mac.m`'s menu bar item) |
+| `stills_win.c` | Recording thumbnails and background images, read with FFmpeg; the dialog for choosing a background |
+| `stubs_win.c` | What isn't built for Windows yet (reading text for auto-blur, the camera), answering "not available" |
 | `source.c`, `media.c` | Shared with macOS: the recording writer and the export (FFmpeg) |
 
 ## Build
@@ -77,6 +80,12 @@ recording and export, to try another one without rebuilding.
   only when the screen changes, and at most 60 a second.
 - **A window** is recorded as the part of its display that it covers, following the window as
   it moves. This is a fallback: see [Known limits](#known-limits).
+- **An area** (drag over part of a display) is that part of the display's picture, cropped on
+  the capture thread.
+- **The Record page's pictures**: a display is copied from the screen with GDI (`StretchBlt`),
+  a window draws itself with `PrintWindow`, both on a pool thread. For a display's picture
+  Vein's own windows are hidden from capture first (the picture waits up to a second for
+  that), and stay hidden while the page keeps asking (about 4 seconds after its last picture).
 - **Vein's own windows** are left out with `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`.
   The toolbar and overlays ask for it through `ui`; `capture_win.c` does it for the others
   while a recording runs, and undoes it afterwards (on the app's own thread).
@@ -91,6 +100,25 @@ recording and export, to try another one without rebuilding.
   macOS), because every Windows has an H.264 encoder and HEVC needs the right GPU.
 - **Windows, panels, overlays and global hotkeys** come from Blood's `ui` package, which has a
   Windows host (Win32, Direct3D 12, DirectWrite).
+- **The tray icon** (`Shell_NotifyIcon`) is a ring with a dot, red while recording, with the
+  time in its tooltip. A left or right click opens the menu: Start/Stop Recording, Show/Hide
+  Toolbar, Open Vein, Quit Vein. It has its own thread and hidden window.
+- **Keystrokes** come from a low-level keyboard hook (`WH_KEYBOARD_LL`) on its own thread,
+  installed only while a recording with the keystroke display runs. Keys are handed to Blood
+  as macOS key codes with ⌘ for the Windows key, ⌥ for Alt and ⌃ for Ctrl, so `keys.blood` is
+  the same on both systems. AltGr combinations that type a character count as typing. Keys
+  sent by other programs (a password manager typing for you) are ignored.
+- **Password fields**: Windows has no "secure input" switch like macOS, so a second thread
+  asks UI Automation 25 times a second whether the focused control is a password field. A key
+  is passed on only if that was false both before and after it (so it arrives about a tenth
+  of a second late); if UI Automation can't answer, the key is dropped, and if UI Automation
+  isn't there at all, keystrokes stay off. See [Known limits](#known-limits) for what it can't see.
+- **Text in exports** (key caps and the drawing tool's text) is drawn with GDI in Segoe UI
+  Semibold, or the font family named in `settings.json` (`"Consolas"`), with symbols the font
+  lacks (⌘ ⌥ ⌫ …) taken from Segoe UI Symbol.
+- **Recording thumbnails and background images** are read with FFmpeg, which is already there
+  for export. Choosing a background opens the standard open dialog (`GetOpenFileName`).
+- **The microphone's name** on the Record page is the default capture device's friendly name.
 
 ## Not built yet
 
@@ -98,14 +126,11 @@ Each of these answers "not available" through `stubs_win.c`, and the app runs wi
 
 | Feature | On Windows today | What would build it |
 |---|---|---|
-| Auto-blur of secrets (text recognition) | Finds nothing; says so on stderr. Blur boxes drawn by hand work | `Windows.Media.Ocr` |
-| Camera bubble | Off | Media Foundation capture |
-| Keystroke visualizer | Off | A `WH_KEYBOARD_LL` hook, DirectWrite for the labels |
-| Background image | Not loaded (colours and gradients need no shim) | WIC, `IFileOpenDialog` |
+| Auto-blur of secrets (text recognition) | Finds nothing; says so on stderr. Blur boxes drawn by hand work | `Windows.Media.Ocr`. It is a WinRT API: from C it needs the Windows SDK's `windows.media.ocr.h`, which mingw-w64 doesn't have, so it couldn't even be compiled on the Mac this was written on. Write `ocr_win.c` on a Windows machine: `RoGetActivationFactory` → `IOcrEngineStatics::TryCreateFromUserProfileLanguages` → a `SoftwareBitmap` of the frame's luma (`vein_media_luma`) → `RecognizeAsync`, polled through `IAsyncInfo`; each `OcrWord` has the rectangle and text `ocr_mac.m` writes out |
+| Camera bubble | Off | Media Foundation capture (`IMFSourceReader`) into its own encoder, and a layered window for the bubble that can be dragged and resized: all of `camera_mac.m`'s 700 lines. Its last part, reading `camera.mp4` back at export, is plain FFmpeg and can move to a shared file as it is |
 
-The camera, keystroke and background stubs match the functions those features bound when this
-was written. After adding a feature with a macOS shim, run `scripts/check-win-symbols.sh`: it
-lists every function the Blood code binds that the Windows sources don't define yet.
+After adding a feature with a macOS shim, run `scripts/check-win-symbols.sh`: it lists every
+function the Blood code binds that the Windows sources don't define yet.
 
 ## Known limits
 
@@ -121,7 +146,33 @@ lists every function the Blood code binds that the Windows sources don't define 
   character away (AltGr+R, AltGr+Z ...). Change them in `settings.json`.
 - **Rotated displays** are recorded sideways, and **HDR displays** as the SDR picture Windows
   hands out, whose colours can look off.
-- **Display names** are "Display 1 (2560x1440)", not the monitor's model name.
+- **Display names** are "Display 1", not the monitor's model name.
+- **Key caps use the macOS symbols**: Ctrl+Shift+K shows as "⌃⇧K" and the Windows key as "⌘",
+  because the labels are made in `keys.blood` (`mods_label`), which doesn't know about Windows
+  yet. Alt with a letter (a menu accelerator) shows nothing.
+- **Passwords the keystroke display can't recognise**: one typed into a terminal (`sudo`,
+  `ssh`), or into an app that draws its own password field and tells UI Automation nothing
+  (some games and remote-desktop windows). Typing ahead into a slow app can also get a
+  character in before its password field has the focus. Use "shortcuts" mode, or switch the
+  keystroke display off, when recording those.
+- **A dead key and the letter after it** show as the plain letter ("e", not "é").
+- **Keys typed into a program running as administrator** aren't seen (Windows keeps them
+  from a hook in an ordinary program), so they aren't shown.
+- **Remapped keys** (PowerToys, AutoHotkey) show as the key pressed, not what it was turned into.
+- **Asking Chrome or Edge about the focus** switches on their accessibility support, which
+  makes them a little slower while a recording with keystrokes runs.
+- **Vein's windows can't be screenshotted while the Record page shows a display** (and for
+  about 4 seconds after), because they are hidden from capture for its live picture.
+- **A window's picture on the Record page** comes out small in a corner for an old app that
+  Windows scales (one that isn't DPI aware) on a scaled display.
+- **Background images need an FFmpeg that reads images** (JPEG, PNG, WebP, BMP, GIF, TIFF).
+  The build `dev-ffmpeg-win.ps1` fetches does; a cut-down one like macOS's
+  (`scripts/ffmpeg-lgpl.sh`) would have to add the `image2` demuxer and those decoders. A
+  phone photo stored sideways (EXIF orientation) is drawn sideways. HEIC isn't read.
+- **A recording's thumbnail** is its key frame at or before 1 second, usually the first frame.
+- **Export text** is GDI's grey antialiasing at whole-pixel sizes: a little softer than
+  macOS's, and emoji are one colour.
+- **The tray icon can linger** after a crash until the mouse passes over it.
 - **Switching the default sound device** mid-recording loses system sound until the old
   device is unplugged (an unplugged device is replaced within two seconds).
 - **BGRA → NV12 runs on the CPU.** It should take a few milliseconds a frame at 4K; if 4K at
@@ -151,6 +202,22 @@ Roughly in the order to try them. None of this has been run.
 8. **A window**: it's followed as it moves; the pointer lines up.
 9. **The app**: the toolbar and Home open; hotkeys register (Ctrl+Alt+R) and say so when
    taken; blur boxes and drawings land where they were drawn.
+   - **Record page**: every display and window has a picture; a display's picture doesn't
+     show Vein itself; the microphone's name is right; a second display's countdown and area
+     selection appear on that display.
+   - **Recordings page**: each recording has a thumbnail with the right colours and length.
+   - **An area**: the recording is exactly the part dragged, at 100% and 150% scaling.
+   - **Tray icon**: it appears, turns red with a running time in its tooltip, each menu item
+     works, it comes back after Explorer restarts, and it goes when Vein quits.
+   - **Text**: a text mark and key caps are drawn in the export, with ⌘ ⌥ ⇧ ⌃ ⌫ ↩ as symbols
+     and not boxes.
+   - **Keystrokes**: typing, shortcuts, arrows and a held modifier show up live and in the
+     export; Vein's own hotkeys don't; AltGr characters and Caps Lock type correctly; typing
+     in other apps isn't slowed or changed (dead keys still work).
+   - **Password fields**: nothing typed into one is in `events.json`: try a web page in
+     Chrome, Edge and Firefox, the Windows sign-in options dialog, and a UAC prompt. Type right
+     up to pressing Tab or Enter.
+   - **Background image**: choosing one works, also from a path with non-ASCII letters or "%".
 10. **Vein's windows are not in the recording** (toolbar, overlays, Home), and Home can be
     screenshotted again once the recording stops.
 11. **The drawing layers stack correctly**: the palette must stay clickable above the drawing
@@ -167,6 +234,7 @@ Roughly in the order to try them. None of this has been run.
 ```sh
 scripts/check-win-symbols.sh     # every function Blood binds has a Windows definition
 scripts/test-win-pipeline.sh     # the conversion and source.c, fed the way capture_win.c feeds them
+scripts/test-win-shims.sh        # key codes against the Blood tables; thumbnails and background images
 blood test settings.blood        # Windows hotkey codes, modifiers and labels
 blood build --emit ir --target windows-x64 -o ir-win    # the Blood code compiles for Windows
 ```
@@ -178,8 +246,12 @@ headers, for example the `mingw-w64-x86_64-headers-git` package from MSYS2 unpac
 ```sh
 clang --target=x86_64-w64-mingw32 -Wall -Wextra -DCOBJMACROS -DNOMINMAX -c \
     -isystem <headers>/mingw64/include -isystem <dir with the empty pthread_time.h> \
-    -I. -Ithird_party/ffmpeg/include capture_win.c stubs_win.c source.c media.c
+    -I. -Ithird_party/ffmpeg/include capture_win.c keys_win.c tray_win.c stills_win.c stubs_win.c source.c media.c
 ```
+
+`test-win-shims.sh` checks background images only against an FFmpeg that reads images; the
+small one macOS ships doesn't, so run it once more with Homebrew's:
+`FFMPEG_DIR="$(brew --prefix ffmpeg)" scripts/test-win-shims.sh`.
 
 A full `vein.exe` can't be linked on a Mac: that needs `lld-link` and the Windows SDK and CRT
 libraries, and Blood only documents linking on Windows.

@@ -15,16 +15,17 @@ Package {
             include_dirs: [".", "third_party/ffmpeg/include"]
             lib_dirs: ["third_party/ffmpeg/lib"]
             libs: ["avcodec", "avformat", "avutil", "swscale", "swresample"]
-            frameworks: ["ScreenCaptureKit", "Vision", "AVFoundation", "CoreText", "ImageIO", "AppKit", "CoreMedia", "CoreVideo", "CoreGraphics", "CoreAudio", "Foundation"]
+            frameworks: ["ScreenCaptureKit", "Vision", "AVFoundation", "CoreText", "ImageIO", "AppKit", "CoreMedia", "CoreVideo", "CoreGraphics", "CoreAudio", "QuartzCore", "Foundation"]
         }
-        // Windows (docs/windows.md): Desktop Duplication and WASAPI in capture_win.c; what isn't
-        // there yet in stubs_win.c. scripts/dev-ffmpeg-win.ps1 fetches third_party/ffmpeg.
+        // Windows (docs/windows.md): Desktop Duplication and WASAPI in capture_win.c, the other
+        // *_win.c shims beside it; what isn't there yet in stubs_win.c.
+        // scripts/dev-ffmpeg-win.ps1 fetches third_party/ffmpeg.
         windows: Link {
-            c_sources: ["capture_win.c", "stubs_win.c", "source.c", "media.c"]
+            c_sources: ["capture_win.c", "keys_win.c", "tray_win.c", "stills_win.c", "stubs_win.c", "source.c", "media.c"]
             c_flags: ["-Wall", "-DCOBJMACROS", "-DNOMINMAX", "-D_CRT_SECURE_NO_WARNINGS"]
             include_dirs: [".", "third_party/ffmpeg/include"]
             lib_dirs: ["third_party/ffmpeg/lib"]
-            libs: ["avcodec", "avformat", "avutil", "swscale", "swresample", "d3d11", "dxgi", "dwmapi", "ole32", "shcore", "shell32", "user32"]
+            libs: ["avcodec", "avformat", "avutil", "swscale", "swresample", "d3d11", "dxgi", "dwmapi", "ole32", "shcore", "shell32", "user32", "gdi32", "comdlg32"]
         }
     }
 }

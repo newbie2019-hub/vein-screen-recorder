@@ -367,7 +367,7 @@ pub fn draw_cursor_settings(a: App, mut v: ui.View<Msg>, head: ui.StyleId) {
     section(mut v, "s-cur", "cursorarrow.rays", "Cursor", "How the pointer looks in the video.") { mut v =>
         row_switch(mut v, "cur-show", "Show the cursor", "When it's hidden, clicks can still animate", c.show, .CursorShow)
         row_switch(mut v, "cur-press", "Press animation", "The cursor dips on a click and springs back", c.press, .CursorPress)
-        row_choice(mut v, "cur-click", "Click animation", "Ripple, pulse, halo, spotlight or none", c.click.label(), .CursorClick)
+        row_menu(a, mut v, "cur-click", "Click animation", "Ripple, pulse, halo, spotlight or none")
     }
 }
 

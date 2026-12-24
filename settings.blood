@@ -26,6 +26,9 @@ pub struct Settings {
     preset: str = "share"
     /// Seconds to count down before recording starts; 0 starts at once.
     countdown: u32 = 0
+    /// After a recording: "review" finds secrets and asks which to blur, "auto" blurs every
+    /// one found, "off" doesn't look.
+    secrets: str = "review"
 }
 
 /// A parsed hotkey: a macOS virtual key code and its modifiers.

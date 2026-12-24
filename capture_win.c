@@ -3,9 +3,10 @@
 // (microphone) -> source.c. One capture thread does all of it, so source.c has one caller.
 // Start and stop are asynchronous so a UI never blocks: poll vein_rec_state(). The cursor is
 // sampled at 120 Hz on that thread and drained by Blood.
-// Exports the same functions as capture_mac.m. Every time here is seconds on
-// QueryPerformanceCounter since capture started; positions are physical pixels (Blood's
-// manifest makes the process per-monitor DPI aware).
+// Exports the same functions as capture_mac.m, but for recording thumbnails (stills_win.c) and
+// the tray icon (tray_win.c). Every time here is seconds on QueryPerformanceCounter since
+// capture started; positions are physical pixels (Blood's manifest makes the process
+// per-monitor DPI aware).
 // NOT YET RUN ON WINDOWS: it compiles against the mingw-w64 headers, nothing more. docs/windows.md
 // lists what to check on a real machine.
 #ifndef COBJMACROS
@@ -27,6 +28,7 @@
 #include <libavutil/log.h>
 #include <libavutil/samplefmt.h>
 #include <limits.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -69,6 +71,8 @@ static double g_t0;
 static double g_scale = 1;       // source pixels per point: the display's DPI / 96
 static HMONITOR g_mon;           // the display being recorded, or holding the recorded window
 static HWND g_window;            // NULL when recording a whole display
+static int g_part;               // recording only g_region of the display
+static double g_region[4];       // that part: x, y, w, h in points from the display's top-left
 static RECT g_mon_rect;          // that display, in desktop pixels
 static volatile LONG g_cx, g_cy; // the recording's top-left inside the display's picture
 static ID3D11Device *g_dev;
@@ -80,6 +84,7 @@ static uint8_t *g_y, *g_uv;      // the frame for source.c: NV12, g_w bytes a ro
 static Audio g_sys, g_mic;
 static HWND g_hidden[32];        // our windows hidden from capture for this recording
 static int g_nhidden;
+static volatile LONG g_hid_tick; // GetTickCount() when one was last hidden
 static SRWLOCK g_cur_lock = SRWLOCK_INIT;
 static double *g_cur;            // cursor samples: t, x, y, buttons
 static size_t g_cur_len, g_cur_cap, g_cur_read;
@@ -319,7 +324,28 @@ static BOOL CALLBACK hide_one(HWND w, LPARAM unused) {
 // Both run on the thread Blood calls us from, which owns the windows: at the start, on each
 // vein_rec_area() while recording (windows opened since), and undone once vein_rec_state()
 // sees the recording over.
-static void hide_own_windows(void) { EnumWindows(hide_one, 0); }
+static void hide_own_windows(void) {
+    int before = g_nhidden;
+    EnumWindows(hide_one, 0);
+    if (g_nhidden > before) InterlockedExchange(&g_hid_tick, (LONG)GetTickCount());
+}
+
+static BOOL CALLBACK showing_one(HWND w, LPARAM found) {
+    DWORD pid = 0, shown = 0;
+    GetWindowThreadProcessId(w, &pid);
+    if (pid != GetCurrentProcessId() || !IsWindowVisible(w) || !GetWindowDisplayAffinity(w, &shown) || shown != WDA_NONE) return TRUE;
+    *(int *)found = 1;
+    return FALSE;
+}
+
+// Whether a screen grab taken now would have one of our windows in it: one is on screen and
+// not hidden from capture, or was hidden so recently the compositor may not have caught up.
+// (Any thread may ask; only the app's thread hides.)
+static int own_windows_showing(void) {
+    int found = 0;
+    EnumWindows(showing_one, (LPARAM)&found);
+    return found || GetTickCount() - (DWORD)g_hid_tick < 80;
+}
 
 static void show_own_windows(void) {
     for (int i = 0; i < g_nhidden; i++) SetWindowDisplayAffinity(g_hidden[i], WDA_NONE);
@@ -364,6 +390,7 @@ static void sample_cursor(double now) {
 // Finds what to record and opens the display and the file. Returns 0 or the error for vein_rec_state().
 static int setup(void) {
     g_window = NULL;
+    g_part = 0;
     g_cx = g_cy = 0;
     if (g_kind == 1) {
         // ponytail: a recorded window is the part of its display it covers, so a window in
@@ -397,6 +424,20 @@ static int setup(void) {
         IDXGIOutputDuplication_GetDesc(g_dup, &d);
         g_w = (int)d.ModeDesc.Width & ~1;
         g_h = (int)d.ModeDesc.Height & ~1;
+        if (g_kind == 2 && g_region[2] >= 16 && g_region[3] >= 16) {
+            // Only the part of the display given to vein_rec_region(), kept inside it.
+            int x = (int)lround(g_region[0] * g_scale), y = (int)lround(g_region[1] * g_scale);
+            int w = (int)lround(g_region[2] * g_scale), h = (int)lround(g_region[3] * g_scale);
+            if (x < 0) { w += x; x = 0; }
+            if (y < 0) { h += y; y = 0; }
+            if (w > g_w - x) w = g_w - x;
+            if (h > g_h - y) h = g_h - y;
+            g_part = 1;
+            g_cx = x;
+            g_cy = y;
+            g_w = w & ~1;
+            g_h = h & ~1;
+        }
     }
     follow_window();
     // ponytail: the size is fixed at the start; a window resized while recording keeps its
@@ -493,8 +534,8 @@ done:
 // ---- what Blood calls (the same functions as capture_mac.m) ----
 
 // Starts recording at native pixels, without the cursor (export draws it), into `path`:
-// display `id` (`kind` 0; id 0 is the main display) or window `id` (`kind` 1), as listed by
-// vein_rec_targets(). `audio`: which tracks start on, 1 system audio, 2 microphone
+// display `id` (`kind` 0; id 0 is the main display), window `id` (`kind` 1), as listed by
+// vein_rec_targets(), or the part of display `id` given to vein_rec_region() (`kind` 2). `audio`: which tracks start on, 1 system audio, 2 microphone
 // (vein_rec_mute switches them later). Returns 0 once started in the background, or -1 if a
 // recording is already running. (-2, no permission, is macOS only: Windows asks for none.)
 // Later failures show up in vein_rec_state().
@@ -555,6 +596,33 @@ typedef struct {
     int nmons;
 } Listing;
 
+// What vein_rec_targets() last listed, line by line, for vein_rec_shoot(): a display or a window.
+typedef struct {
+    HMONITOR mon;
+    HWND win;
+} Item;
+
+// A picture of one of them: taken on a pool thread, collected by vein_rec_shot().
+typedef struct {
+    uint8_t *px;  // RGBA
+    uint32_t w, h;
+    int ready;
+} Shot;
+
+enum { MAX_ITEMS = 256 };
+static Item g_items[MAX_ITEMS];
+static int g_nitems;
+static SRWLOCK g_shot_lock = SRWLOCK_INIT;
+static Shot g_shots[MAX_ITEMS];   // by index in g_items
+static volatile LONG g_list;      // counts the lists made: a picture for an older list is dropped
+static volatile LONG g_shooting;  // display pictures being taken
+static double g_shot_asked;       // when one was last asked for
+
+// Remembers the line just written (none if it didn't fit) as the next item.
+static void list_item(const Listing *l, uint64_t before, HMONITOR mon, HWND win) {
+    if (l->n > before && g_nitems < MAX_ITEMS) g_items[g_nitems++] = (Item){mon, win};
+}
+
 static BOOL CALLBACK list_monitor(HMONITOR m, HDC dc, RECT *r, LPARAM p) {
     (void)dc;
     (void)r;
@@ -575,7 +643,7 @@ static BOOL CALLBACK list_window(HWND w, LPARAM p) {
     if (SUCCEEDED(DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof cloaked)) && cloaked) return TRUE;
     if (!window_rect(w, &r) || r.right - r.left < 120 || r.bottom - r.top < 80) return TRUE;
     if (GetWindowTextW(w, title, 256) <= 0) return TRUE;
-    for (wchar_t *c = title; *c; c++) if (*c == L'\r' || *c == L'\n') *c = L' ';
+    for (wchar_t *c = title; *c; c++) if (*c == L'\r' || *c == L'\n' || *c == L'\t') *c = L' ';
 
     const wchar_t *app = L"";
     HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -590,16 +658,28 @@ static BOOL CALLBACK list_window(HWND w, LPARAM p) {
     char title8[768], app8[768];
     WideCharToMultiByte(CP_UTF8, 0, title, -1, title8, sizeof title8, NULL, NULL);
     WideCharToMultiByte(CP_UTF8, 0, app, -1, app8, sizeof app8, NULL, NULL);
-    if (*app8) put(l->out, l->cap, &l->n, "W %u %s \xE2\x80\x94 %s\n", (unsigned)(ULONG_PTR)w, app8, title8);
+    uint64_t before = l->n;
+    if (*app8) put(l->out, l->cap, &l->n, "W %u %s\t%s\n", (unsigned)(ULONG_PTR)w, app8, title8);
     else put(l->out, l->cap, &l->n, "W %u %s\n", (unsigned)(ULONG_PTR)w, title8);
+    list_item(l, before, NULL, w);
     return TRUE;
 }
 
-// Lists what can be recorded into `out`, one per line: "D <id> <name>" for each display (the
-// one with the mouse first) and "W <id> <app — title>" for each app window on screen, front
-// to back. Returns the bytes written.
+// Lists what can be recorded into `out`, one per line. For each display (the one with the
+// mouse first): "D <id> <name>\t<pixels wide> <high>\t<x> <y> <w> <h>", the last four its frame
+// as vein_rec_area() gives it. For each app window on screen, front to back:
+// "W <id> <app>\t<title>" (the title alone when the app can't be read). Returns the bytes written.
 uint64_t vein_rec_targets(uint8_t *out, uint64_t cap) {
     Listing l = {.out = out, .cap = cap};
+    // A new list: pictures of the old one's items are no use any more.
+    AcquireSRWLockExclusive(&g_shot_lock);
+    InterlockedIncrement(&g_list);
+    for (int i = 0; i < MAX_ITEMS; i++) {
+        free(g_shots[i].px);
+        g_shots[i] = (Shot){0};
+    }
+    ReleaseSRWLockExclusive(&g_shot_lock);
+    g_nitems = 0;
     EnumDisplayMonitors(NULL, NULL, list_monitor, (LPARAM)&l);
     POINT mouse = {0, 0};
     GetCursorPos(&mouse);
@@ -608,9 +688,13 @@ uint64_t vein_rec_targets(uint8_t *out, uint64_t cap) {
         for (int i = 0; i < l.nmons; i++) {
             if ((l.mons[i] == first) != (pass == 0)) continue;
             RECT r = rect_of(l.mons[i]);
-            // ponytail: "Display 1 (2560x1440)"; QueryDisplayConfig has the monitor's real name.
-            put(out, cap, &l.n, "D %u Display %d (%ldx%ld)\n", (unsigned)(ULONG_PTR)l.mons[i], i + 1,
-                (long)(r.right - r.left), (long)(r.bottom - r.top));
+            long pw = r.right - r.left, ph = r.bottom - r.top;
+            double k = scale_of(l.mons[i]);
+            uint64_t before = l.n;
+            // ponytail: "Display 1"; QueryDisplayConfig has the monitor's real name.
+            put(out, cap, &l.n, "D %u Display %d\t%ld %ld\t%g %g %g %g\n", (unsigned)(ULONG_PTR)l.mons[i], i + 1, pw, ph,
+                r.left / k, r.top / k, pw / k, ph / k);
+            list_item(&l, before, l.mons[i], NULL);
         }
     EnumWindows(list_window, (LPARAM)&l);
     return l.n;
@@ -619,7 +703,7 @@ uint64_t vein_rec_targets(uint8_t *out, uint64_t cap) {
 // Where overlays go while recording, in `ui`'s points on Windows (pixels / the display's
 // scale, from the top-left of the main display): out[0..3] the frame (x, y, w, h) of the
 // display being recorded, or holding the recorded window; out[4..5] the recording's top-left
-// inside that display (it moves with a recorded window).
+// inside that display (it moves with a recorded window; a recorded part has its own).
 void vein_rec_area(double *out, uint64_t cap) {
     if (cap < 6) return;
     if (g_state == ST_RECORDING) hide_own_windows();
@@ -630,8 +714,8 @@ void vein_rec_area(double *out, uint64_t cap) {
     out[1] = r.top / k;
     out[2] = (r.right - r.left) / k;
     out[3] = (r.bottom - r.top) / k;
-    out[4] = g_window ? g_cx / k : 0;
-    out[5] = g_window ? g_cy / k : 0;
+    out[4] = g_window || g_part ? g_cx / k : 0;
+    out[5] = g_window || g_part ? g_cy / k : 0;
 }
 
 // Whether a key is held right now (a Windows virtual-key code).
@@ -660,9 +744,16 @@ int32_t vein_rec_stop(void) {
 // recording hit an error.
 int32_t vein_rec_state(void) {
     LONG s = g_state;
-    if (g_nhidden && (s == ST_DONE || s < 0)) show_own_windows();
+    // Our windows come back into screenshots once no recording needs them out, nor the Record
+    // page's picture of a display (it asks again every second or two while it's open).
+    if (g_shooting) hide_own_windows();
+    else if (g_nhidden && (s == ST_IDLE || s == ST_DONE || s < 0) && host_now() - g_shot_asked > 4) show_own_windows();
     return s;
 }
+
+// The state alone, for the other Windows shims' own threads (vein_rec_state() also tidies up
+// windows, which belongs to the app's thread).
+int32_t vein_win_state(void) { return g_state; }
 
 int32_t vein_rec_frames(void) { return g_frames; }
 
@@ -739,27 +830,174 @@ void vein_log_to_file(void) {
     _wfreopen(path, L"a", stderr);
 }
 
-/* ponytail: the macOS-only extras below are stubs on Windows until they're built there:
- * target thumbnails (Windows.Graphics.Capture / BitBlt), region recording (crop in the capture
- * thread), the mic's name (IMMDevice friendly name), recording thumbnails (Media Foundation
- * IMFSourceReader) and a tray icon (Shell_NotifyIcon). The app shows placeholders instead. */
-void vein_rec_shoot(uint32_t i, uint32_t maxw) { (void)i; (void)maxw; }
-uint32_t vein_rec_shot(uint32_t i, uint8_t *out, uint64_t cap, uint32_t *dims, uint64_t dcap) {
-    (void)i; (void)out; (void)cap;
-    if (dcap >= 2) dims[0] = dims[1] = 0;
-    return 1;
+// ---- pictures of what can be recorded, for the Record page ----
+
+#ifndef PW_RENDERFULLCONTENT
+#define PW_RENDERFULLCONTENT 0x00000002  // Windows 8.1 and later
+#endif
+
+// The sw x sh pixels at (sx, sy) of `src`, scaled to fit maxw x maxw, as RGBA (the caller
+// frees it); NULL if they can't be read.
+static uint8_t *scaled_rgba(HDC src, int sx, int sy, int sw, int sh, DWORD rop, uint32_t maxw, uint32_t *w, uint32_t *h) {
+    if (sw < 1 || sh < 1) return NULL;
+    uint32_t tw = maxw, th = (uint32_t)lround((double)maxw * sh / sw);
+    if (th > maxw) {
+        th = maxw;
+        tw = (uint32_t)lround((double)maxw * sw / sh);
+    }
+    if (tw < 1 || th < 1) return NULL;
+    BITMAPINFO bi = {.bmiHeader = {.biSize = sizeof(BITMAPINFOHEADER), .biWidth = (LONG)tw, .biHeight = -(LONG)th,  // top row first
+                                   .biPlanes = 1, .biBitCount = 32, .biCompression = BI_RGB}};
+    uint8_t *bits = NULL, *px = NULL;
+    HDC mem = CreateCompatibleDC(src);
+    HBITMAP bmp = mem ? CreateDIBSection(mem, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0) : NULL;
+    if (bmp) {
+        HGDIOBJ old = SelectObject(mem, bmp);
+        SetStretchBltMode(mem, HALFTONE);  // averages the pixels it shrinks
+        SetBrushOrgEx(mem, 0, 0, NULL);
+        if (StretchBlt(mem, 0, 0, (int)tw, (int)th, src, sx, sy, sw, sh, rop) && (px = malloc((size_t)tw * th * 4)) != NULL) {
+            GdiFlush();
+            for (size_t i = 0; i < (size_t)tw * th; i++) {  // BGRX -> RGBA
+                px[4 * i] = bits[4 * i + 2];
+                px[4 * i + 1] = bits[4 * i + 1];
+                px[4 * i + 2] = bits[4 * i];
+                px[4 * i + 3] = 255;
+            }
+            *w = tw;
+            *h = th;
+        }
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+    }
+    if (mem) DeleteDC(mem);
+    return px;
 }
-void vein_rec_region(double x, double y, double w, double h) { (void)x; (void)y; (void)w; (void)h; }
-uint64_t vein_mic_name(uint8_t *out, uint64_t cap) { (void)out; (void)cap; return 0; }
-uint32_t vein_media_thumb(const uint8_t *path, uint64_t len, uint32_t maxw, uint8_t *out, uint64_t cap, double *info, uint64_t icap) {
-    (void)path; (void)len; (void)maxw; (void)out; (void)cap;
-    if (icap >= 3) info[0] = info[1] = info[2] = 0;
+
+typedef struct {
+    Item it;
+    uint32_t i, maxw;
+    LONG list;
+} ShotJob;
+
+static DWORD WINAPI shot_work(void *arg) {
+    ShotJob *j = arg;
+    uint32_t w = 0, h = 0;
+    uint8_t *px = NULL;
+    RECT r, full;
+    HDC screen = GetDC(NULL);  // the whole desktop, in pixels
+    if (screen && j->it.win) {
+        if (window_rect(j->it.win, &r) && GetWindowRect(j->it.win, &full)) {
+            // The window draws itself, so nothing in front of it shows. `full` includes the
+            // invisible resize borders that `r` leaves out.
+            // ponytail: an app Windows scales for it (not DPI aware) comes out small in a
+            // corner; scale by its own DPI if those show up.
+            HDC mem = CreateCompatibleDC(screen);
+            HBITMAP bmp = CreateCompatibleBitmap(screen, full.right - full.left, full.bottom - full.top);
+            if (mem && bmp) {
+                HGDIOBJ old = SelectObject(mem, bmp);
+                if (PrintWindow(j->it.win, mem, PW_RENDERFULLCONTENT))
+                    px = scaled_rgba(mem, r.left - full.left, r.top - full.top, r.right - r.left, r.bottom - r.top, SRCCOPY, j->maxw, &w, &h);
+                SelectObject(mem, old);
+            }
+            if (bmp) DeleteObject(bmp);
+            if (mem) DeleteDC(mem);
+            // A window that won't: the screen where it is.
+            if (!px) px = scaled_rgba(screen, r.left, r.top, r.right - r.left, r.bottom - r.top, SRCCOPY | CAPTUREBLT, j->maxw, &w, &h);
+        }
+    } else if (screen) {
+        // The app's thread hides our windows from capture (here and in vein_rec_state, also
+        // one that opens just now, like Home): wait for that, but not for ever.
+        for (int tries = 0; tries < 25 && own_windows_showing(); tries++) Sleep(40);
+        r = rect_of(j->it.mon);
+        px = scaled_rgba(screen, r.left, r.top, r.right - r.left, r.bottom - r.top, SRCCOPY | CAPTUREBLT, j->maxw, &w, &h);
+    }
+    if (screen) ReleaseDC(NULL, screen);
+    AcquireSRWLockExclusive(&g_shot_lock);
+    if (j->list == g_list) {
+        Shot *s = &g_shots[j->i];
+        free(s->px);
+        *s = (Shot){px, w, h, 1};
+        px = NULL;
+    }
+    ReleaseSRWLockExclusive(&g_shot_lock);
+    free(px);
+    if (!j->it.win) InterlockedDecrement(&g_shooting);
+    free(j);
     return 0;
 }
-void vein_menu_update(uint32_t recording, double secs, uint32_t bar_shown, const uint8_t *rh, uint64_t rl, const uint8_t *bh, uint64_t bl) {
-    (void)recording; (void)secs; (void)bar_shown; (void)rh; (void)rl; (void)bh; (void)bl;
+
+// Starts a picture of item `i` of the last vein_rec_targets list, at most `maxw` pixels wide
+// and high, without the mouse pointer; vein_rec_shot collects it. A display's picture leaves
+// our own windows out, as its recording would: they're hidden from capture on the app's
+// thread, and vein_rec_state() shows them again once the pictures stop being asked for.
+void vein_rec_shoot(uint32_t i, uint32_t maxw) {
+    if (i >= (uint32_t)g_nitems || maxw < 16) return;
+    ShotJob *j = malloc(sizeof *j);
+    if (!j) return;
+    *j = (ShotJob){.it = g_items[i], .i = i, .maxw = maxw, .list = g_list};
+    if (!j->it.win) {
+        InterlockedIncrement(&g_shooting);
+        g_shot_asked = host_now();
+        hide_own_windows();
+    }
+    if (!QueueUserWorkItem(shot_work, j, WT_EXECUTELONGFUNCTION)) shot_work(j);
 }
-uint32_t vein_menu_take(void) { return 0; }
+
+// Copies a finished picture of item `i` into `out` (RGBA) and its size into dims[0..1]. Returns
+// 1 when it was ready (dims 0 if it failed, or was never asked for), 0 while it's being taken.
+uint32_t vein_rec_shot(uint32_t i, uint8_t *out, uint64_t cap, uint32_t *dims, uint64_t dcap) {
+    if (dcap < 2) return 0;
+    dims[0] = dims[1] = 0;
+    if (i >= (uint32_t)g_nitems) return 1;
+    AcquireSRWLockExclusive(&g_shot_lock);
+    Shot *s = &g_shots[i];
+    uint32_t ready = (uint32_t)s->ready;
+    if (ready) {
+        uint64_t size = (uint64_t)s->w * s->h * 4;
+        if (s->px && size <= cap) {
+            memcpy(out, s->px, (size_t)size);
+            dims[0] = s->w;
+            dims[1] = s->h;
+        }
+        free(s->px);
+        *s = (Shot){0};
+    }
+    ReleaseSRWLockExclusive(&g_shot_lock);
+    return ready;
+}
+
+// The next display recording covers only this part of the display (points from its top-left);
+// start it with kind 2.
+void vein_rec_region(double x, double y, double w, double h) {
+    g_region[0] = x;
+    g_region[1] = y;
+    g_region[2] = w;
+    g_region[3] = h;
+}
+
+// The default microphone's name ("Microphone (USB Audio Device)"), or 0 bytes when there's none.
+uint64_t vein_mic_name(uint8_t *out, uint64_t cap) {
+    // PKEY_Device_FriendlyName, our own copy like the GUIDs above.
+    static const PROPERTYKEY name = {{0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14};
+    IMMDeviceEnumerator *en = NULL;
+    IMMDevice *dev = NULL;
+    IPropertyStore *props = NULL;
+    PROPVARIANT v;
+    int n = 0;
+    PropVariantInit(&v);
+    HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);  // the app's thread already has; this pairs with it
+    if (cap <= INT_MAX && SUCCEEDED(CoCreateInstance(&V_MMDeviceEnumerator, NULL, CLSCTX_ALL, &V_IMMDeviceEnumerator, (void **)&en)) &&
+        SUCCEEDED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eCapture, eConsole, &dev)) &&
+        SUCCEEDED(IMMDevice_OpenPropertyStore(dev, STGM_READ, &props)) && SUCCEEDED(IPropertyStore_GetValue(props, &name, &v)) &&
+        v.vt == VT_LPWSTR && v.pwszVal)
+        n = WideCharToMultiByte(CP_UTF8, 0, v.pwszVal, -1, (char *)out, (int)cap, NULL, NULL) - 1;  // without its 0
+    PropVariantClear(&v);
+    if (props) IPropertyStore_Release(props);
+    if (dev) IMMDevice_Release(dev);
+    if (en) IMMDeviceEnumerator_Release(en);
+    if (SUCCEEDED(com)) CoUninitialize();
+    return n > 0 ? (uint64_t)n : 0;
+}
 
 /* Setting a shortcut: while on, vein_key_captured reports the next key pressed (a virtual-key
  * code; *mods 1 Win, 2 Shift, 4 Alt, 8 Ctrl), read by polling the keyboard state. */
@@ -797,6 +1035,13 @@ int32_t vein_key_captured(uint32_t *mods) {
  * keeps going, so pause is a no-op until capture_win.c drops and retimes like capture_mac.m. */
 static int g_paused_win;
 void vein_rec_pause(uint32_t on) { g_paused_win = on != 0; }
+// No live lens on Windows yet: the overlay outlines where the zoom is instead.
+uint32_t vein_rec_lens(uint32_t on, double x, double y, double side, double round, double alpha, double sx, double sy,
+                       double sside, double border, uint32_t rgb, double shadow, double shadow_alpha, double shadow_dy) {
+    (void)on; (void)x; (void)y; (void)side; (void)round; (void)alpha; (void)sx; (void)sy; (void)sside;
+    (void)border; (void)rgb; (void)shadow; (void)shadow_alpha; (void)shadow_dy;
+    return 0;
+}
 uint32_t vein_rec_paused(void) { return g_paused_win ? 1u : 0u; }
 
 #include <shlobj.h> /* DROPFILES */

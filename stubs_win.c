@@ -1,8 +1,8 @@
-// What Vein can't do on Windows yet. Each stub answers the way its Blood caller already
-// understands as "not here", so the app runs without the feature instead of failing to link.
-// To build a feature, move its functions into their own *_win.c with the same signatures (the
-// macOS shim beside each group documents them). scripts/check-win-symbols.sh lists any
-// function the Blood code binds that is still missing here.
+// What Vein can't do on Windows yet: reading text for auto-blur, and the camera. Each stub
+// answers the way its Blood caller already understands as "not here", so the app runs without
+// the feature instead of failing to link. To build a feature, move its functions into their
+// own *_win.c with the same signatures (the macOS shim beside each group documents them).
+// scripts/check-win-symbols.sh lists any function the Blood code binds that is still missing here.
 #include <stdint.h>
 #include <stdio.h>
 
@@ -45,28 +45,6 @@ int32_t vein_cam_play(int64_t t_us, int32_t cx, int32_t cy, int32_t cw, int32_t 
     (void)y; (void)yn; (void)u; (void)un; (void)v; (void)vn;
     return -1;
 }
-
-// ---- keystrokes (keys_mac.m: an event tap and CoreText; a WH_KEYBOARD_LL hook and DirectWrite here) ----
-
-uint32_t vein_keys_available(void) { return 0; }
-uint32_t vein_keys_request(void) { return 0; }
-int32_t vein_keys_start(void) { return -1; }
-void vein_keys_stop(void) {}
-uint64_t vein_keys_drain(double *out, uint64_t cap) { (void)out; (void)cap; return 0; }
-int32_t vein_keys_text(const uint8_t *label, uint64_t label_len, const uint8_t *font, uint64_t font_len, double px,
-                       uint8_t *out, uint64_t cap, uint32_t *w, uint32_t *h) {
-    (void)label; (void)label_len; (void)font; (void)font_len; (void)px; (void)out; (void)cap; (void)w; (void)h;
-    return -1;
-}
-
-// ---- background pictures (backdrop_mac.m: ImageIO and NSOpenPanel; WIC and IFileOpenDialog here) ----
-
-uint32_t vein_pics_available(void) { return 0; }
-int32_t vein_pics_load(const uint8_t *path, uint64_t len, uint32_t w, uint32_t h, uint8_t *rgba, uint64_t cap) {
-    (void)path; (void)len; (void)w; (void)h; (void)rgba; (void)cap;
-    return -1;
-}
-uint64_t vein_pics_choose(uint8_t *out, uint64_t cap) { (void)out; (void)cap; return 0; }
 
 /* Camera playback at export (the camera isn't recorded on Windows yet, so there's nothing to play). */
 int32_t vein_cam_play_seek(int64_t t_us) { (void)t_us; return -1; }

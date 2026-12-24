@@ -1,6 +1,6 @@
 // The recorder app:
 // - Home: the main window (home.blood): Record (what to record, audio, camera, quality,
-//   countdown), Recordings, Presets and Settings.
+//   countdown), Recordings and Settings.
 // - Toolbar: a floating capsule at the bottom of the screen (its hotkey hides it), and on
 //   macOS a menu bar item that shows the recording time.
 // - Countdown: a big number on the recorded screen before recording starts.
@@ -47,7 +47,7 @@ pub enum Grab { Nothing, Move, Corner { i: u64 } }
 
 /// Home's sidebar pages.
 @derive(Copy, Eq, Show)
-pub enum Page { Record, Recordings, Presets, Settings }
+pub enum Page { Record, Recordings, Settings }
 
 /// What the Record page records: a whole display, one app window, or part of a display.
 @derive(Copy, Eq, Show)
@@ -75,7 +75,12 @@ pub enum Msg {
     NextDisplay
     Countdown
     NextPreset
-    UsePreset { i: u64 }
+    /// Opens (or closes) the drop-down `key`.
+    Menu { key: str }
+    /// Picks option `i` of drop-down `key`.
+    Choose { key: str, i: u64 }
+    /// Steps "Blur secrets" to its next choice.
+    SecretsMode
     SetTab { tab: Tab }
     ShowFolder
     Tick
@@ -167,6 +172,8 @@ priv const INKS: [u32; 6] = [0xFF3B30, 0xFFCC00, 0x34C759, 0x0A84FF, 0xFFFFFF, 0
 priv const WIDTHS: [f64; 3] = [3.0, 6.0, 10.0]
 priv const PALETTE_W: f32 = 54.0
 priv const PALETTE_H: f32 = 640.0
+/// The hidden window that takes the keys while you type a text mark.
+priv const TEXT_SINK: f32 = 24.0
 /// How near (points) a click must be to pick a mark or a handle.
 priv const SLOP: f64 = 8.0
 
@@ -253,6 +260,14 @@ pub struct App {
     login: bool = false
     /// The hotkeys need registering again.
     rekey: bool = true
+    /// The zoom lens is on screen (see `show_lens`), so the overlay doesn't outline it.
+    lens_live: bool = false
+    /// The hidden text window's field has been focused for this text mark.
+    text_focused: bool = false
+    /// The open drop-down's key, or "".
+    menu: str = ""
+    /// The cameras, read when the camera drop-down opens.
+    cam_names: Vec<str> = []
     /// The shortcut just saved (flashes green for `flash_ticks` more ticks), or -1.
     flash: i64 = -1
     flash_ticks: u64 = 0
@@ -412,13 +427,13 @@ fn shell(a: App, mut sh: ui.app.Shell<Win, Msg>) {
             screen_share_private: true
         })
         if a.typing {
-            // Just below where the text goes (AppKit's y runs up), so the text shows unhidden.
-            let k = a.s.tl.scale
-            let x = a.area[0] + a.type_x / k + a.area[4]
-            let top = a.area[1] + a.area[3] - (a.type_y / k + a.area[5])
-            let y = std.f64.max(top - TEXT_PT[a.width] * 1.3 - 58.0, a.area[1] + 8.0)
+            // The overlay can't take the keyboard, so a tiny window does, hidden behind the
+            // middle of the tools (same dark, and the tools sit above it). What's typed shows
+            // where you clicked, drawn on the overlay.
+            let x = a.area[0] + 16.0 + ((PALETTE_W - TEXT_SINK) / 2.0).to_f64()
+            let y = py + ((PALETTE_H - TEXT_SINK) / 2.0).to_f64()
             sh.window_with(.TextBox, "Vein text", ui.app.WindowSpec {
-                kind: .FloatingPanel { size: ui.app.Size.new(340.0, 50.0), origin: .Some(ui.app.Point.new(x.to_f32(), y.to_f32())), close: .Hide }
+                kind: .FloatingPanel { size: ui.app.Size.new(TEXT_SINK, TEXT_SINK), origin: .Some(ui.app.Point.new(x.to_f32(), y.to_f32())), close: .Hide }
                 screen_share_private: true
             })
         }
@@ -577,9 +592,9 @@ fn draw_settings(a: App, mut v: ui.View<Msg>, head: ui.StyleId, muted: ui.StyleI
             row_button(mut v, "file", "Settings file", clip(a.settings_file, 60), "Open", .EditKeys)
         }
         .Recording => section(mut v, "s-rec", "video", "Recording", "How recordings start and where they go.") { mut v =>
-            row_choice(mut v, "count", "Countdown before recording", "A timer counts down on the screen first", countdown_label(a.settings.countdown), .Countdown)
+            row_menu(a, mut v, "count", "Countdown before recording", "A timer counts down on the screen first")
             row_button(mut v, "folder", "Recordings folder", clip(a.out, 60), "Show", .ShowFolder)
-            row_value(mut v, "blur", "Blur secrets", "After every recording", false)
+            row_menu(a, mut v, "secrets", "Blur secrets", "Emails, API keys, tokens, card numbers and passwords on screen")
         }
         .Audio => section(mut v, "s-aud", "speaker.wave.2", "Audio", "Each source is its own track, mixed when exporting.") { mut v =>
             row_switch(mut v, "mic", "Microphone", if a.mic_name.len() > 0 { a.mic_name.clone() } else { "Default microphone" }, a.mic, .Mic)
@@ -587,10 +602,10 @@ fn draw_settings(a: App, mut v: ui.View<Msg>, head: ui.StyleId, muted: ui.StyleI
         }
         .Camera => {
             // -- settings: camera --
-            draw_camera_settings(a.settings.look.camera, mut v, head, muted)
+            draw_camera_settings(a, mut v, head, muted)
         }
-        .Output => section(mut v, "s-out", "square.and.arrow.up", "Output", "How recordings are exported. More on the Presets page.") { mut v =>
-            row_choice(mut v, "preset", "Preset", preset_detail(a.settings.preset), preset_title(a.settings.preset), .NextPreset)
+        .Output => section(mut v, "s-out", "square.and.arrow.up", "Output", "How recordings are exported.") { mut v =>
+            row_menu(a, mut v, "preset", "Quality", preset_detail(a.settings.preset))
             row_value(mut v, "format", "Format", "MP4", false)
             row_value(mut v, "where", "Saved to", clip(a.out, 50), false)
         }
@@ -617,8 +632,8 @@ fn draw_settings(a: App, mut v: ui.View<Msg>, head: ui.StyleId, muted: ui.StyleI
             let ks = a.settings.look.keys
             section(mut v, "s-ks", "keyboard.badge.eye", "Keystrokes", "Show the keys you press in the video.") { mut v =>
                 row_switch(mut v, "ks-on", "Show keystrokes", "Needs Input Monitoring permission. Never shown in password fields", ks.enabled, .KeysShow)
-                row_choice(mut v, "mode", "Show", "Every key, or only shortcuts like ⌘C", if ks.mode == "shortcuts" { "Shortcuts only" } else { "Every key" }, .KeysMode)
-                row_choice(mut v, "place", "Position", "Font, colours and timing are in settings.json", ks.position, .KeysPlace)
+                row_menu(a, mut v, "keys-mode", "Show", "Every key, or only shortcuts like ⌘C")
+                row_menu(a, mut v, "keys-place", "Position", "Font, colours and timing are in settings.json")
             }
 
             // -- settings: zoom --
@@ -691,7 +706,7 @@ fn draw_marks(a: App, mut v: ui.View<Msg>, picking: bool) {
             for b in a.s.tl.blurs {
                 if b.end >= a.elapsed { outline(mut c, to_points(a, b.at), ui.Color.srgb(255, 69, 58, 0.9)) }
             }
-            if a.zoom is .Some(z) { outline(mut c, to_points(a, a.settings.look.zoom.outline(a.s.tl, z, a.elapsed)), ui.Color.srgb(10, 132, 255, 0.9)) }
+            if a.zoom is .Some(z) && !a.lens_live { outline(mut c, to_points(a, a.settings.look.zoom.outline(a.s.tl, z, a.elapsed)), ui.Color.srgb(10, 132, 255, 0.9)) }
             if a.drag is .Some(r) { outline(mut c, r, ui.Color.srgb(255, 255, 255, 0.95)) }
             if !picking {
                 let i: u64 = 0
@@ -717,7 +732,7 @@ fn draw_marks(a: App, mut v: ui.View<Msg>, picking: bool) {
                 let k = a.s.tl.scale
                 let draft = Mark {
                     tool: .Text, pts: [Ink { x: a.type_x, y: a.type_y, t: 0.0 }], rgb: INKS[a.ink], width: TEXT_PT[a.width] * k
-                    start: 0.0, end: OPEN, text: if a.typed.len() > 0 { a.typed.clone() } else { "|" }
+                    start: 0.0, end: OPEN, text: "${a.typed}|"
                 }
                 text_view(mut v, a, "draft", draft)
             }
@@ -778,15 +793,14 @@ fn text_view(mut v: ui.View<Msg>, a: App, key: str, m: Mark) {
     }
 }
 
-/// The box a text mark is typed in: Enter puts it on screen, Esc drops it.
+/// Where a text mark's keys go, out of sight (see `TEXT_SINK`): Enter puts it on screen, Esc
+/// drops it.
 fn draw_text_box(a: App, mut v: ui.View<Msg>) {
-    let p = pal()
-    let root = v.style(ui.Style { bg: .Some(ui.Color.srgb(20, 20, 23, 1.0)), pad: ui.Insets { left: 10.0, right: 10.0, top: 8.0, bottom: 8.0 } })
-    v.row("box", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, style: root }) { mut v =>
+    let root = v.style(ui.Style { bg: .Some(ui.Color.srgb(20, 20, 23, 1.0)), color: .Some(ui.Color.srgb(20, 20, 23, 1.0)) })
+    v.row("box", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
         v.key(.Enter, ui.Mods {}, .TextDone)
         v.key(.Escape, ui.Mods {}, .TextCancel)
-        v.field("txt", "Text", a.typed, ui.FieldSpec { h: .Fixed { pt: 32.0 } }) { move s => .Typed { s } }
-        say(mut v, "hint", "↩", 13.0, ui.FACE_MEDIUM, p.muted)
+        v.field("txt", "", a.typed, ui.FieldSpec { h: .Fill }) { move s => .Typed { s } }
     }
 }
 
@@ -1183,6 +1197,7 @@ fn stop(mut a: App) needs { Rec, Cam, Keys } {
     // pause began (the next recording starts unpaused).
     a.paused = false
     end_zoom(mut a)
+    show_lens(mut a)
     a.drawing = false
     a.live = .None
     a.edit = .None
@@ -1302,6 +1317,7 @@ fn tick(mut a: App) needs { Rec, Media, Ocr, Cam, Keys, Pics, std.sys.Fs } {
             a.elapsed = Rec.now()
             Rec.area(mut a.area)
             follow_zoom_key(mut a)
+            show_lens(mut a)
             if st != RECORDING { stop(mut a) }
         }
         .Stopping => {
@@ -1317,6 +1333,8 @@ fn tick(mut a: App) needs { Rec, Media, Ocr, Cam, Keys, Pics, std.sys.Fs } {
                     }
                 }
                 a.phase = .Scanning
+                // "Don't look": straight to the export.
+                if a.settings.secrets == "off" { a.scan = Scanner {} }
             }
         }
         .Scanning => {
@@ -1338,7 +1356,8 @@ fn tick(mut a: App) needs { Rec, Media, Ocr, Cam, Keys, Pics, std.sys.Fs } {
             if done {
                 a.groups = groups(a.scan.found)
                 a.keep = Vec.filled(a.groups.len(), true)
-                if a.groups.len() == 0 {
+                // "Blur them all": every find is kept, no questions.
+                if a.groups.len() == 0 || a.settings.secrets == "auto" {
                     begin_export(mut a)
                 } else {
                     a.phase = .Reviewing
@@ -1373,6 +1392,8 @@ fn tick(mut a: App) needs { Rec, Media, Ocr, Cam, Keys, Pics, std.sys.Fs } {
 }
 
 fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Rec, Media, Ocr, Cam, Keys, Pics, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    // Doing anything else closes an open drop-down.
+    if a.menu.len() > 0 && !(msg is .Menu { .. } || msg is .Choose { .. } || msg is .Tick || msg is .Typed { .. }) { a.menu = "" }
     match msg {
         .Record => {
             if a.regioning || a.phase is .Counting { cancel(mut a) }
@@ -1406,8 +1427,22 @@ fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Rec, Media, Ocr
             a.settings.preset = PRESETS[(i + 1) % PRESETS.len()]
             save(mut a)
         }
-        .UsePreset { i } => {
-            if i < PRESETS.len() { a.settings.preset = PRESETS[i] }
+        .Menu { key } => {
+            a.menu = if a.menu == key { "" } else { key.clone() }
+            if key == "cam-device" { a.cam_names = camera_names() }
+        }
+        .Choose { key, i } => {
+            // Steps the drop-down's own "next" message round to option i, so each setting saves
+            // the way it always has.
+            let (opts, at, next) = menu_of(a, key)
+            a.menu = ""
+            let n = opts.len()
+            if n == 0 || i >= n { return }
+            let steps = (i + n - at % n) % n
+            for _ in 0..steps { on(mut a, next.clone(), mut cmds) }
+        }
+        .SecretsMode => {
+            a.settings.secrets = if a.settings.secrets == "review" { "auto" } else if a.settings.secrets == "auto" { "off" } else { "review" }
             save(mut a)
         }
         .SetTab { tab } => {
@@ -1573,7 +1608,6 @@ fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Rec, Media, Ocr
         .Sketch { start, end, x, y, sx, sy } => {
             if a.drawing && a.phase is .Recording {
                 sketch(mut a, start, end, x, y, sx, sy)
-                if start && a.typing { cmds.after(std.time.millis(120), .FocusText) }
             }
         }
         // -- on: cursor --
@@ -1612,6 +1646,72 @@ fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Rec, Media, Ocr
 
 /// Registers the hotkeys from the settings. Returns the combos that didn't parse or were
 /// taken by another app, for the status line.
+/// A drop-down's options, the one chosen, and the message that steps to the next option
+/// (options are listed in the order that message steps through them).
+pub fn menu_of(a: App, key: str) -> (Vec<str>, u64, Msg) {
+    let l = a.settings.look
+    if key == "count" {
+        let at = for i in 0..COUNTDOWNS.len() { if COUNTDOWNS[i] == a.settings.countdown { break i } } else { 0 }
+        return ([countdown_label(c) for c in COUNTDOWNS], at, .Countdown)
+    }
+    if key == "preset" {
+        let at = for i in 0..PRESETS.len() { if PRESETS[i] == a.settings.preset { break i } } else { 0 }
+        return ([preset_title(p) for p in PRESETS], at, .NextPreset)
+    }
+    if key == "secrets" {
+        let at: u64 = if a.settings.secrets == "auto" { 1 } else if a.settings.secrets == "off" { 2 } else { 0 }
+        return (["Find them, then ask", "Blur them all", "Don't look"], at, .SecretsMode)
+    }
+    if key == "keys-mode" { return (["Every key", "Shortcuts only"], if l.keys.mode == "shortcuts" { 1 } else { 0 }, .KeysMode) }
+    if key == "keys-place" {
+        let at = for i in 0..KEY_PLACES.len() { if KEY_PLACES[i] == l.keys.position { break i } } else { 0 }
+        return ([place_label(p) for p in KEY_PLACES], at, .KeysPlace)
+    }
+    if key == "cur-click" {
+        let at: u64 = match l.cursor.click { .None => 0, .Ripple => 1, .Pulse => 2, .Halo => 3, .Spotlight => 4 }
+        return (["None", "Ripple", "Pulse", "Halo", "Spotlight"], at, .CursorClick)
+    }
+    if key == "bg-style" { return (l.background.styles(), l.background.style(), .Background { edit: .Next }) }
+    if key == "cam-shape" {
+        let at: u64 = match l.camera.shape { .Circle => 0, .Rounded => 1, .Rectangle => 2 }
+        return (["Circle", "Rounded square", "Rectangle"], at, .Camera { act: .Shape })
+    }
+    if key == "cam-size" {
+        let at: u64 = if l.camera.size_name() == "Medium" { 1 } else if l.camera.size_name() == "Large" { 2 } else { 0 }
+        return (["Small", "Medium", "Large"], at, .Camera { act: .Size })
+    }
+    if key == "cam-corner" {
+        let at: u64 = match l.camera.position { .BottomRight => 0, .BottomLeft => 1, .TopLeft => 2, .TopRight => 3 }
+        return (["Bottom right", "Bottom left", "Top left", "Top right"], at, .Camera { act: .Corner })
+    }
+    if key == "cam-device" {
+        let opts: Vec<str> = ["Default"]
+        let at: u64 = 0
+        for i in 0..a.cam_names.len() {
+            opts.push(clip(a.cam_names[i], 32))
+            if a.cam_names[i] == l.camera.device { at = i + 1 }
+        }
+        return (opts, at, .Camera { act: .Device })
+    }
+    ([], 0, .Tick)
+}
+
+/// "bottom-left" -> "Bottom left".
+fn place_label(s: str) -> str {
+    let t = s.replace("-", " ")
+    if t.len() == 0 { return t }
+    "${std.text.ascii_upper_str(t[0..1].clone())}${t[1..t.len()].clone()}"
+}
+
+test "drop-downs list their options in the order their next message steps" {
+    assert place_label("bottom-left") == "Bottom left" && place_label("top") == "Top"
+    let a = App {}
+    let (opts, at, _) = menu_of(a, "secrets")
+    assert opts.len() == 3 && at == 0
+    let (cams, cat, _) = menu_of(a, "cam-device")
+    assert cams.len() == 1 && cat == 0
+}
+
 /// The Shortcuts tab's rows, in the order `hotkey` numbers them.
 priv const KEY_ROWS: [str; 8] = [
     "Start or stop recording", "Pause or resume", "Zoom on the mouse (hold, or tap to stay zoomed)", "Blur a box",
@@ -1703,11 +1803,12 @@ pub fn run_app(background: bool) -> u8 needs { ui.WindowHost, Rec, Media, Ocr, C
     a.status = why
     a.login = login_on()
     a.settings_file = settings_path()
-    // For screenshots while developing: VEIN_PAGE=recordings|presets|settings, VEIN_TAB=<n>,
-    // VEIN_SAVED=<a file> (the export notice).
+    // For screenshots while developing: VEIN_PAGE=recordings|settings, VEIN_TAB=<n>,
+    // VEIN_SAVED=<a file> (the export notice), VEIN_MENU=<a drop-down's key> (opened).
     let page = std.sys.Env.var("VEIN_PAGE") ?? ""
     a.saved = std.sys.Env.var("VEIN_SAVED") ?? ""
-    if page == "recordings" { a.page = .Recordings } else if page == "presets" { a.page = .Presets } else if page == "settings" { a.page = .Settings }
+    a.menu = std.sys.Env.var("VEIN_MENU") ?? ""
+    if page == "recordings" { a.page = .Recordings } else if page == "settings" { a.page = .Settings }
     let tabs: Vec<Tab> = [.General, .Recording, .Audio, .Camera, .Output, .Shortcuts, .Appearance]
     a.tab = tabs[std.num.min(std.num.parse_u64(std.sys.Env.var("VEIN_TAB") ?? "0") ?? 0, 6)]
     a.files = list_recordings(a.out)
@@ -1720,6 +1821,13 @@ pub fn run_app(background: bool) -> u8 needs { ui.WindowHost, Rec, Media, Ocr, C
     defer r.close()
     r.set_quit_policy(.Explicit)
     while r.next(mut a, shell, draw, { mut s, move m, mut c => on(mut s, move m, mut c) }) {
+        // A text mark's keys go to the hidden text window: once it's open, focus its field from
+        // there (asked from the overlay, where the click was, the focus lands on the overlay).
+        if !a.typing { a.text_focused = false }
+        if a.typing && !a.text_focused && r.is_open(.TextBox) {
+            a.text_focused = true
+            let _ = r.send(mut a, .TextBox, .FocusText, { mut s, move m, mut c => on(mut s, move m, mut c) })
+        }
         if a.listening >= 0 && !a.keys_off && r.is_open(.Bar) {
             a.keys_off = true
             let _ = r.with_window(.Bar) { mut w => for id in 1..HK_COUNT + 1 { let _ = w.unregister_hotkey(id) } }

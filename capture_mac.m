@@ -18,6 +18,8 @@
 #include <unistd.h>
 #include "source.h"
 
+static void lens_frame(CVPixelBufferRef pb);
+
 enum { ST_IDLE = 0, ST_STARTING = 1, ST_RECORDING = 2, ST_STOPPING = 3, ST_DONE = 4 };
 
 @interface VeinOut : NSObject <SCStreamOutput, SCStreamDelegate>
@@ -101,6 +103,7 @@ static void push_audio(int kind, CMSampleBufferRef sb) {
     if ([info[SCStreamFrameInfoStatus] integerValue] != SCFrameStatusComplete) return;
     CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sb);
     if (!pb || atomic_load(&g_paused)) return;
+    lens_frame(pb);
     double secs = rec_time(CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb)));
     CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
     int r = vsrc_video(CVPixelBufferGetBaseAddressOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
@@ -752,4 +755,120 @@ int32_t vein_key_captured(uint32_t *mods) {
     int code = atomic_exchange(&g_cap_code, -1);
     if (code >= 0) *mods = atomic_load(&g_cap_mods);
     return code;
+}
+
+// -- The zoom lens on screen while recording ------------------------------------------------
+// A click-through window showing the newest captured frame, cropped to the part the lens
+// magnifies. The capture leaves out Vein's own windows, so the lens never sees itself, and the
+// export draws its own lens: this one is only so you can see what you're zooming on.
+
+#include <os/lock.h>
+
+static NSPanel *g_lens_win;
+static CALayer *g_lens_glass;
+static CVPixelBufferRef g_lens_next;   // newest frame, from the capture queue
+static CVPixelBufferRef g_lens_shown;  // the one on screen
+static os_unfair_lock g_lens_lock = OS_UNFAIR_LOCK_INIT;
+static _Atomic int g_lens_on, g_lens_queued;
+static double g_lens_src[3];           // the square it shows, in recording pixels: x, y, side
+static const double LENS_PAD = 48;     // room round the glass for its shadow
+
+static void lens_contents(void) {
+    os_unfair_lock_lock(&g_lens_lock);
+    CVPixelBufferRef pb = g_lens_next ? CVPixelBufferRetain(g_lens_next) : NULL;
+    os_unfair_lock_unlock(&g_lens_lock);
+    if (!pb || !g_lens_glass) { if (pb) CVPixelBufferRelease(pb); return; }
+    double w = (double)CVPixelBufferGetWidth(pb), h = (double)CVPixelBufferGetHeight(pb);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    g_lens_glass.contents = (__bridge id)CVPixelBufferGetIOSurface(pb);
+    // contentsRect runs up from the bottom of the picture, like the layer.
+    g_lens_glass.contentsRect = CGRectMake(g_lens_src[0] / w, 1.0 - (g_lens_src[1] + g_lens_src[2]) / h, g_lens_src[2] / w, g_lens_src[2] / h);
+    [CATransaction commit];
+    if (g_lens_shown) CVPixelBufferRelease(g_lens_shown);
+    g_lens_shown = pb;
+}
+
+// From the capture queue: keep the frame and, once at a time, show it on the main thread.
+static void lens_frame(CVPixelBufferRef pb) {
+    if (!atomic_load(&g_lens_on)) return;
+    CVPixelBufferRetain(pb);
+    os_unfair_lock_lock(&g_lens_lock);
+    CVPixelBufferRef old = g_lens_next;
+    g_lens_next = pb;
+    os_unfair_lock_unlock(&g_lens_lock);
+    if (old) CVPixelBufferRelease(old);
+    if (atomic_exchange(&g_lens_queued, 1)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        atomic_store(&g_lens_queued, 0);
+        if (atomic_load(&g_lens_on)) lens_contents();
+    });
+}
+
+static void lens_hide(void) {
+    atomic_store(&g_lens_on, 0);
+    if (g_lens_win) [g_lens_win orderOut:nil];
+    os_unfair_lock_lock(&g_lens_lock);
+    CVPixelBufferRef old = g_lens_next;
+    g_lens_next = NULL;
+    os_unfair_lock_unlock(&g_lens_lock);
+    if (old) CVPixelBufferRelease(old);
+    if (g_lens_glass) g_lens_glass.contents = nil;
+    if (g_lens_shown) { CVPixelBufferRelease(g_lens_shown); g_lens_shown = NULL; }
+}
+
+// Shows (on) or hides the lens. x, y, side: where it goes, in screen points (AppKit's, y up);
+// round its corner radius; alpha how solid; sx, sy, sside the square of the recording it shows
+// (recording pixels); then its border and shadow. 1 when it's shown.
+uint32_t vein_rec_lens(uint32_t on, double x, double y, double side, double round, double alpha,
+                       double sx, double sy, double sside, double border, uint32_t rgb,
+                       double shadow, double shadow_alpha, double shadow_dy) {
+    if (![NSThread isMainThread]) return 0;
+    if (!on) { if (atomic_load(&g_lens_on) || g_lens_win.visible) lens_hide(); return 0; }
+    if (!g_lens_win) {
+        g_lens_win = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 10, 10)
+                                                styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                                                  backing:NSBackingStoreBuffered defer:NO];
+        g_lens_win.opaque = NO;
+        g_lens_win.backgroundColor = NSColor.clearColor;
+        g_lens_win.hasShadow = NO;
+        g_lens_win.ignoresMouseEvents = YES;
+        g_lens_win.level = NSStatusWindowLevel;
+        g_lens_win.hidesOnDeactivate = NO;
+        g_lens_win.animationBehavior = NSWindowAnimationBehaviorNone;
+        g_lens_win.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                        NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
+        NSView *v = g_lens_win.contentView;
+        v.wantsLayer = YES;
+        g_lens_glass = [CALayer layer];
+        g_lens_glass.masksToBounds = YES;
+        g_lens_glass.contentsGravity = kCAGravityResize;
+        g_lens_glass.backgroundColor = NSColor.blackColor.CGColor;
+        [v.layer addSublayer:g_lens_glass];
+    }
+    g_lens_src[0] = sx; g_lens_src[1] = sy; g_lens_src[2] = sside;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [g_lens_win setFrame:NSMakeRect(x - LENS_PAD, y - LENS_PAD, side + 2 * LENS_PAD, side + 2 * LENS_PAD) display:NO];
+    CALayer *root = g_lens_win.contentView.layer;
+    g_lens_glass.frame = CGRectMake(LENS_PAD, LENS_PAD, side, side);
+    g_lens_glass.cornerRadius = round;
+    g_lens_glass.borderWidth = border;
+    g_lens_glass.borderColor = CGColorCreateSRGB(((rgb >> 16) & 255) / 255.0, ((rgb >> 8) & 255) / 255.0, (rgb & 255) / 255.0, 1.0);
+    CGPathRef path = CGPathCreateWithRoundedRect(g_lens_glass.frame, round, round, NULL);
+    root.shadowPath = path;
+    CGPathRelease(path);
+    root.shadowColor = NSColor.blackColor.CGColor;
+    root.shadowOpacity = (float)shadow_alpha;
+    root.shadowRadius = shadow / 2;
+    root.shadowOffset = CGSizeMake(0, -shadow_dy);
+    [CATransaction commit];
+    g_lens_win.alphaValue = alpha;
+    if (!atomic_exchange(&g_lens_on, 1)) {
+        lens_contents();
+        [g_lens_win orderFrontRegardless];
+    } else if (!g_lens_win.visible) {
+        [g_lens_win orderFrontRegardless];
+    }
+    return 1;
 }

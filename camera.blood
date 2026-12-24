@@ -362,14 +362,15 @@ pub fn camera_on(mut a: App, act: CamAct) needs { Rec, Cam, std.sys.Fs, std.sys.
 }
 
 /// The camera's part of the Settings page.
-pub fn draw_camera_settings(l: CameraLook, mut v: ui.View<Msg>, head: ui.StyleId, muted: ui.StyleId) {
+pub fn draw_camera_settings(a: App, mut v: ui.View<Msg>, head: ui.StyleId, muted: ui.StyleId) {
+    let l = a.settings.look.camera
     section(mut v, "s-cam", "web.camera", "Camera", "Your camera in a bubble. Drag it to move it; drag its edge, scroll or pinch to resize.") { mut v =>
         row_switch(mut v, "cam-on", "Show the camera", "On while previewing and recording", l.enabled, .Camera { act: .Toggle })
         row_switch(mut v, "cam-mirror", "Mirror it", "Like looking in a mirror", l.mirror, .Camera { act: .Mirror })
-        row_choice(mut v, "cam-shape", "Shape", "Circle, rounded square or 16:9", l.shape.label(), .Camera { act: .Shape })
-        row_choice(mut v, "cam-size", "Size", "You can also resize the bubble itself", l.size_name(), .Camera { act: .Size })
-        row_choice(mut v, "cam-corner", "Starts at", "Where the bubble first appears", l.position.label(), .Camera { act: .Corner })
-        row_choice(mut v, "cam-device", "Camera", "Border, shadow and corners are in settings.json", if l.device.len() == 0 { "Default" } else { clip(l.device, 28) }, .Camera { act: .Device })
+        row_menu(a, mut v, "cam-shape", "Shape", "Circle, rounded square or 16:9")
+        row_menu(a, mut v, "cam-size", "Size", "You can also resize the bubble itself")
+        row_menu(a, mut v, "cam-corner", "Starts at", "Where the bubble first appears")
+        row_menu(a, mut v, "cam-device", "Camera", "Border, shadow and corners are in settings.json")
     }
 }
 
