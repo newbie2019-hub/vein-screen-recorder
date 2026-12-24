@@ -55,6 +55,16 @@ jobs:
           $env:PATH = "$PWD;$PWD\third_party\ffmpeg\bin;$env:PATH"
           blood test
 
+      - name: Diagnose
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $env:PATH = "$PWD;$PWD\third_party\ffmpeg\bin;$env:PATH"
+          blood test -k "dragged box" --show-output; "exit $LASTEXITCODE"
+          blood test -k "dragged box" --engine vm; "exit $LASTEXITCODE"
+          .\vein.exe help; "vein.exe exit $LASTEXITCODE"
+          .\vein.exe targets; "vein.exe targets exit $LASTEXITCODE"
+
       - name: Package
         shell: pwsh
         run: |
