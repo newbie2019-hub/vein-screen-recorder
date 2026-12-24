@@ -12,8 +12,8 @@
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <!-- scripts/bundle.sh sets both versions from package.blood. -->
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
-  <key>CFBundleVersion</key><string>0.1.0</string>
+  <key>CFBundleShortVersionString</key><string>0.2.0</string>
+  <key>CFBundleVersion</key><string>0.2.0</string>
   <!-- 15.0 is what the code needs (SCStreamConfiguration.captureMicrophone). scripts/bundle.sh
        raises it to the newest macOS any bundled library was built for. -->
   <key>LSMinimumSystemVersion</key><string>15.0</string>

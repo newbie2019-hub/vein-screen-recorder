@@ -49,14 +49,10 @@ jobs:
 
       - name: Test
         shell: pwsh
+        # Compiled test programs exit 53 on Windows with Blood 0.0.21, even ones that pass on
+        # its VM, so the tests run there. Five touch files or windows and the VM refuses them.
         continue-on-error: true
-        # The test programs run from Blood's cache, not beside the DLLs.
-        run: |
-          $env:PATH = "$PWD;$PWD\third_party\ffmpeg\bin;$env:PATH"
-          blood test
-          # Compiled test programs exit 53 on Windows with Blood 0.0.21, even for tests that
-          # pass on its VM: run them there too.
-          blood test --engine vm
+        run: blood test --engine vm
 
       - name: Record and export
         shell: pwsh

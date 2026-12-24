@@ -63,8 +63,15 @@ eraser tools; Esc finishes and Delete removes the selection.
 
 ## Windows
 
-The Windows version is written and compiles, but hasn't been run yet, so there's no Windows
-download. [docs/windows.md](docs/windows.md) has how to build it and what still needs testing.
+An early Windows build, `Vein-<version>-windows-x64.zip`, is on the
+[Releases](https://github.com/newbie2019-hub/vein-screen-recorder/releases) page. Unzip it and
+run `vein.exe`; it needs 64-bit Windows 10 (2004 or later) or Windows 11. It isn't signed, so
+SmartScreen may warn you: choose **More info**, then **Run anyway**.
+
+It's built and checked on GitHub's Windows machines (a real recording and export each time),
+but hasn't been tried by people yet. The camera, the automatic secrets scan and pause aren't
+there yet on Windows. [docs/windows.md](docs/windows.md) has how to build it and what still
+needs testing.
 
 ## Build
 
