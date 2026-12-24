@@ -221,7 +221,7 @@ test "hotkeys parse into key codes and modifiers, and read back as symbols" {
     assert parse_combo("r") is .None
     assert parse_combo("shift+r") is .None
     assert parse_combo("ctrl+nope") is .None
-    assert combo_label("ctrl+opt+z") == "⌃⌥Z"
+    assert combo_label("ctrl+opt+z") == (if std.os.target() is .Windows { "Ctrl+Alt+Z" } else { "⌃⌥Z" })
 }
 
 test "on Windows hotkeys are virtual-key codes, Ctrl is ui's cmd and the Windows key its ctrl" {
