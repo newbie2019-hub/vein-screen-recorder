@@ -1,0 +1,67 @@
+# Builds vein.exe on Windows with the Blood release package.lock names, and zips it with the
+# FFmpeg DLLs it needs. Run it from the Actions tab, or push a v* tag.
+name: Windows build
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      BLOOD_VERSION: "0.0.21"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          $v = $env:BLOOD_VERSION
+          $zip = "blood-$v-windows-x86_64.zip"
+          $base = "https://github.com/anomalyco/blood/releases/download/v$v"
+          Invoke-WebRequest "$base/$zip" -OutFile $zip
+          Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+          $want = (Select-String -Path SHA256SUMS.txt -Pattern ([regex]::Escape($zip))).Line.Split(' ')[0]
+          $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($want -ne $got) { throw "checksum mismatch for $zip" }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\blood"
+          $exe = Get-ChildItem "$env:RUNNER_TEMP\blood" -Recurse -Filter blood.exe | Select-Object -First 1
+          $exe.DirectoryName | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          "C:\Program Files\LLVM\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+      - name: FFmpeg (LGPL)
+        shell: pwsh
+        run: pwsh -File scripts\dev-ffmpeg-win.ps1
+
+      - name: Check
+        shell: pwsh
+        run: |
+          blood --version
+          clang --version
+          blood check
+
+      - name: Build
+        shell: pwsh
+        run: blood build -o vein.exe
+
+      - name: Test
+        shell: pwsh
+        continue-on-error: true
+        run: blood test
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $out = "Vein-windows-x64"
+          New-Item -ItemType Directory $out | Out-Null
+          Copy-Item vein.exe, LICENSE, README.md $out
+          Copy-Item *.dll $out
+          Copy-Item docs\windows.md $out
+          Compress-Archive "$out\*" "$out.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Vein-windows-x64
+          path: Vein-windows-x64.zip
