@@ -50,7 +50,10 @@ jobs:
       - name: Test
         shell: pwsh
         continue-on-error: true
-        run: blood test
+        # The test programs run from Blood's cache, not beside the DLLs.
+        run: |
+          $env:PATH = "$PWD;$PWD\third_party\ffmpeg\bin;$env:PATH"
+          blood test
 
       - name: Package
         shell: pwsh
