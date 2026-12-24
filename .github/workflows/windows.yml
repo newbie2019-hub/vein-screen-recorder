@@ -54,16 +54,20 @@ jobs:
         run: |
           $env:PATH = "$PWD;$PWD\third_party\ffmpeg\bin;$env:PATH"
           blood test
+          # Compiled test programs exit 53 on Windows with Blood 0.0.21, even for tests that
+          # pass on its VM: run them there too.
+          blood test --engine vm
 
-      - name: Diagnose
+      - name: Record and export
         shell: pwsh
-        continue-on-error: true
         run: |
-          $env:PATH = "$PWD;$PWD\third_party\ffmpeg\bin;$env:PATH"
-          blood test -k "dragged box" --show-output; "exit $LASTEXITCODE"
-          blood test -k "dragged box" --engine vm; "exit $LASTEXITCODE"
-          .\vein.exe help; "vein.exe exit $LASTEXITCODE"
-          .\vein.exe targets; "vein.exe targets exit $LASTEXITCODE"
+          # A real recording of the runner's screen, then an export, then a look at the file.
+          .\vein.exe record rec 3 --no-mic
+          if ($LASTEXITCODE -ne 0) { throw "record failed: $LASTEXITCODE" }
+          Get-ChildItem rec
+          .\vein.exe export rec out.mp4
+          if ($LASTEXITCODE -ne 0) { throw "export failed: $LASTEXITCODE" }
+          & "$PWD\third_party\ffmpeg\bin\ffprobe.exe" -v error -show_entries stream=codec_name,width,height,duration -of compact out.mp4
 
       - name: Package
         shell: pwsh
