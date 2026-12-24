@@ -40,6 +40,7 @@ jobs:
         run: |
           blood --version
           clang --version
+          blood pkg fetch
           blood check
 
       - name: Build
